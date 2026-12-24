@@ -1,0 +1,18 @@
+id: pet_guard
+name: Pet Guard
+name[zh]: 宠物守门员
+version: 0.6.1
+author: OpenBMB_CamAI
+icon: icon.png
+desc: Multi-pet zone monitoring with local YOLO and MiniCPM-V
+desc[zh]: 多宠物区域监测与语音提醒
+exclude:
+  - __pycache__
+  - dist
+  - .gitignore
+  - .env
+  - tests
+  - guard.log*
+  - fault.log
+  - fault.log.1
+  - fault.log.2

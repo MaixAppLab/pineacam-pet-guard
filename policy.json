@@ -1,0 +1,12 @@
+{
+  "zone": [0.25, 0.35, 0.75, 0.82],
+  "approach_margin": 0.20,
+  "volume": 35,
+  "warning_margin": 0.03,
+  "entry_frames": 1,
+  "exit_frames": 3,
+  "retry_seconds": 0.5,
+  "identity_refresh_seconds": 5.0,
+  "disappearance_seconds": 3.0,
+  "disappearance_frames": 8
+}

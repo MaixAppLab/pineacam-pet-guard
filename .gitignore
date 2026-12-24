@@ -1,0 +1,6 @@
+.env
+__pycache__/
+dist/
+guard_session.json
+guard.log*
+fault.log*
