@@ -41,7 +41,81 @@ class PolicyTrackerDouble:
         return assigned
 
 
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        directory = patch.object(main, 'DATA', self.root/'persistent')
+        directory.start(); self.addCleanup(directory.stop)
+        cfg = self.root / 'config'
+        cfg.mkdir()
+        self.data = {'other': 1, 'pets': [dict(name='A',species='cat',size='small',colors=['white'],
+                      description='White coat',allowed=True), dict(name='B',allowed=True)]}
+        (cfg/'pets.json').write_text(json.dumps(self.data))
+        self.page = main.PetSettings(self.root)
+
+    def test_edit_active_profile_and_live_permissions(self):
+        sounds = {}
+        with patch.object(main,'wav_pcm',return_value=b'pcm'):
+            self.page.tap(410,250,sounds); self.page.tap(410,350,sounds)
+        self.assertEqual(json.loads(self.page.path.read_text()), self.data)
+        self.assertEqual(json.loads(self.page.permissions.read_text()), {'A': False})
+        self.assertEqual(self.page.path, self.root/'config/pets.json')
+        self.assertEqual(sounds['A'][0].name,'unauthorized_entry.wav')
+        self.page.tap(410,250,sounds); self.page.tap(410,300,sounds)
+        self.assertFalse(sounds)
+        self.assertTrue(main.PetSettings(self.root).pet['allowed'])
+        self.page.tap(500,440,sounds); self.assertEqual(self.page.pet['name'],'B')
+        self.assertEqual(self.page.tap(560,20,sounds),'back')
+
+    def test_failed_save_keeps_previous_permission(self):
+        before = self.page.path.read_bytes()
+        sounds = {}
+        with patch.object(main,'wav_pcm',return_value=b'pcm'), patch.object(main.os,'replace',side_effect=OSError()):
+            self.page.tap(410,250,sounds); self.page.tap(410,350,sounds)
+        self.assertTrue(self.page.pet['allowed']); self.assertFalse(sounds)
+        self.assertEqual(self.page.path.read_bytes(),before)
+
+    def test_permissions_survive_new_execution_directory(self):
+        with patch.object(main, 'wav_pcm', return_value=b'pcm'):
+            self.page.set_allowed(False, {})
+        new_root = self.root/'next_run'
+        (new_root/'config').mkdir(parents=True)
+        (new_root/'config/pets.json').write_text(json.dumps(self.data))
+        reopened = main.PetSettings(new_root)
+        self.assertFalse(reopened.pet['allowed'])
+        self.assertTrue(reopened.pets[1]['allowed'])
+
+    def test_avatar_and_fallback(self):
+        img = MagicMock(); canvas = MagicMock()
+        self.page.avatar(canvas,img,'fmt'); canvas.draw_circle.assert_called()
+        d = self.root/'pet_images'; d.mkdir(); (d/'A.jpg').touch()
+        self.page.avatar(canvas,img,'fmt'); canvas.draw_image.assert_called_once()
+        img.load.side_effect = RuntimeError('bad image'); canvas.reset_mock()
+        self.page.avatar(canvas,img,'fmt'); canvas.draw_circle.assert_called()
+        self.page.pet.update(enter_wav='hidden.wav',exit_wav='hidden.wav')
+        rendered = self.page.render(img,'fmt')
+        self.assertNotIn('hidden.wav',str(rendered.draw_string.call_args_list))
+
+
 class NativeAdapterTests(unittest.TestCase):
+    def test_weak_duplicate_is_not_another_pet(self):
+        strong = dict(box(100), label='cat')
+        weak = dict(box(101), score=.2)
+        self.assertEqual(main.filter_pet_boxes([weak,strong]), [strong])
+        # Distinct overlapping animals, two strong hypotheses and lone weak
+        # observations must remain available to the safety checks / ByteTrack.
+        for other in (dict(weak,x=118), dict(weak,score=.75)):
+            self.assertEqual(main.filter_pet_boxes([other,strong]), [strong,other])
+        self.assertEqual(main.filter_pet_boxes([weak]), [weak])
+
+    def test_encoder_returns_no_image(self):
+        frame = MagicMock()
+        frame.to_jpeg.return_value = None
+        with self.assertRaisesRegex(ValueError, 'no image'):
+            main.snapshot(frame)
+
     def test_audio_write_status_checked(self):
         maix = MagicMock()
         maix.err.Err.ERR_NONE = 0
@@ -291,6 +365,18 @@ class GuardTests(unittest.TestCase):
             for path in pair:
                 self.assertTrue(any(main.wav_pcm(path)))
 
+    def test_allowed_identity_survives_zone_exit_not_overlap(self):
+        p, = self.frames(box(21))
+        visit, sent = p.visit, self.now
+        self.assertTrue(self.guard.accept(p, visit, sent, self.now, 'cat-one', True))
+        self.frames(box(10))
+        self.assertNotEqual(visit, p.visit)
+        self.assertTrue(self.guard.accept(p, visit, sent, self.now, 'cat-one', True))
+        self.assertEqual(p.name, 'cat-one')
+        self.assertIsNone(self.cue())
+        self.frames(box(10), box(15), count=1)
+        self.assertFalse(self.guard.accept(p, visit, sent, self.now, 'cat-one', True))
+
     def test_early_identity_warns_only_at_entry(self):
         self.guard.approach = (0, 0, 600, 480)
         pet, = self.frames(box(10))
@@ -343,6 +429,28 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(main.match_scene(results*2, [box(100)], 640, 480), {0:'unknown'})
         self.assertEqual(main.match_scene(results, [box(100),box(110)], 640, 480), {0:'unknown',1:'unknown'})
         self.assertRaises(ValueError, main.parse_identity, raw, {'a':'cat'})
+
+    def test_single_strong_track_and_timeout_case(self):
+        p, = self.frames(box(180))
+        profiles = {'a':'dog'}
+        row = ('a','dog / a (90%)',[344,292],.90)
+        strong = main.strong_single_match([row],[p.box],profiles,640,480)
+        self.assertTrue(strong)
+        self.assertTrue(self.guard.accept(p,p.visit,self.now,self.now,'a',True,strong_single=strong))
+        self.guard.api_outcome('Timeout', self.now+.1)
+        self.assertEqual(self.cue(), ('a','no'))
+        self.assertFalse(main.strong_single_match([row],[p.box,box(350)],profiles,640,480))
+        self.assertFalse(main.strong_single_match([row],[p.box],{'a':'cat'},640,480))
+        self.assertFalse(main.strong_single_match([(*row[:3],.89)],[p.box],profiles,640,480))
+        self.assertFalse(main.strong_single_match([row],[p.box],profiles,640,480,threshold=.95))
+
+    def test_single_result_after_gap_remains_candidate(self):
+        p, = self.frames(box(180))
+        sent = self.now
+        self.frames(count=1); self.frames(box(180),count=1)
+        self.guard.accept(p,p.visit,sent,self.now,'a',True,strong_single=True)
+        self.assertEqual((p.name,p.candidate), ('unknown','a'))
+        self.assertIsNone(self.cue())
 
     def test_clear_zone_praises_lost_track_without_api(self):
         pet, = self.frames(box(180))
@@ -558,6 +666,29 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(status,'HTTP 429 retry_after=95.0')
         response.read.assert_not_called()
         self.assertNotIn('dummy-private',str(output.call_args_list))
+        conn.close.assert_called_once()
+
+    def test_track23_weak_overlap_does_not_erase_evidence(self):
+        p, = self.frames(box(180))
+        sent = self.now
+        self.guard.accept(p, p.visit, sent, sent, 'a', True)
+        # Strong .57 and rescue .25, IoU about .39 as in the board log.
+        strong, weak = dict(box(180),score=.57), dict(box(215),score=.25)
+        self.guard.tracker.update = lambda boxes: [(p.number,0)]
+        self.frames(strong, weak, count=13)
+        self.assertIsNone(self.cue())
+        self.assertEqual(p.candidate,'a')
+        self.frames(strong,count=1)
+        self.assertIs(self.visible[0],p)
+        self.assertTrue(self.guard.accept(p,p.visit,sent,self.now,'a',True))
+        self.assertEqual(self.cue(),('a','no'))
+
+    def test_slow_connect_discards_frame_before_send(self):
+        conn = MagicMock()
+        with patch.object(main.http.client,'HTTPSConnection',return_value=conn), \
+                patch.object(main,'tls_context'), patch.object(main.time,'perf_counter',side_effect=[0,0,0,14,14]):
+            self.assertEqual(main.identify(b'jpeg','dummy',('prompt',{})),([], 'Timeout (connect)'))
+        conn.request.assert_not_called()
         conn.close.assert_called_once()
 
     def test_session_generation_and_independent_shared_reply(self):

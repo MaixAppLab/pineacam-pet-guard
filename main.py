@@ -10,6 +10,7 @@ import faulthandler
 import http.client
 import json
 import logging
+import signal
 from logging.handlers import RotatingFileHandler
 import os
 import ssl
@@ -70,6 +71,7 @@ BUSY = Path("/maixapp/modelbest/run/busy")
 BUSY_OWNER = Path("/tmp/pet_guard.busy.owner")
 MODEL = Path(os.getenv("PET_GUARD_MODEL", "/root/models/yolo11n.mud"))
 MIN_SCORE = 0.45
+SINGLE_PET_CONFIDENCE = 0.90
 TRACK_LOW_SCORE = 0.10
 TARGETS = {"cat", "dog"}
 DATA = Path("/root/.local/share/pet_guard")
@@ -111,6 +113,22 @@ LOG.addHandler(logging.NullHandler())
 LOG.propagate = False
 
 
+def exit_signal(error):
+    """Recover only signum from MaixPy's handler during SystemExit unwinding."""
+    if isinstance(error, SystemExit):
+        tb = error.__traceback__
+        while tb:
+            if tb.tb_frame.f_code.co_name == 'signal_handle':
+                signum = tb.tb_frame.f_locals.get('signum')
+                if isinstance(signum, int):
+                    try:
+                        return f' signal={signal.Signals(signum).name}({int(signum)})'
+                    except ValueError:
+                        return f' signal={int(signum)}'
+            tb = tb.tb_next
+    return ''
+
+
 def start():
     """Keep diagnostics on the board even if the IDE console disappears."""
     with ExitStack() as cleanup:
@@ -131,7 +149,7 @@ def start():
                 cleanup.callback(faulthandler.disable)
         except (OSError, RuntimeError):
             print('[pet_guard] Board diagnostics partially unavailable', flush=True)
-        LOG.info('Starting v0.9.0 health=%s', process_health())
+        LOG.info('Starting v0.10.4 health=%s', process_health())
         try:
             run()
         except BaseException as error:
@@ -139,21 +157,55 @@ def start():
             tb = error.__traceback__
             while tb and tb.tb_next:
                 tb = tb.tb_next
-            LOG.error('Exit %s at %s:%s', type(error).__name__, tb.tb_frame.f_code.co_name, tb.tb_lineno)
+            LOG.error('Exit %s at %s:%s%s', type(error).__name__, tb.tb_frame.f_code.co_name, tb.tb_lineno,
+                      exit_signal(error))
             raise
         LOG.info('Normal exit; resources released')
 
 
+def profile_path(root):
+    return root / 'config/pets.json'
+
+
+def permission_overrides(path):
+    try:
+        values = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(values, dict) or any(type(v) is not bool for v in values.values()):
+        raise ValueError('Invalid saved permissions')
+    return values
+
+
+def effective_pets(profile, permissions):
+    pets = json.loads(profile.read_text(encoding='utf-8'))['pets']
+    values = permission_overrides(permissions)
+    for pet in pets:
+        if pet['name'] in values:
+            pet['allowed'] = values[pet['name']]
+    return pets
+
+
+def cue_paths(root, pet):
+    paths = []
+    for field, default in [('enter_wav', 'unauthorized_entry.wav'), ('exit_wav', 'approved_exit.wav')]:
+        filename = pet.get(field, default)
+        if not isinstance(filename, str) or Path(filename).name != filename or not filename.endswith('.wav'):
+            raise ValueError('Expected a WAV filename')
+        path = root / 'sounds' / filename
+        if not path.is_file() and filename != default:
+            print(f'[pet_guard] {pet["name"]}: missing {filename}; using generic {default}', flush=True)
+            path = root / 'sounds' / default
+        paths.append(path)
+    return paths
+
+
 def identity_config():
-    # Editable configuration lives in the project-local config directory.
     root = Path(__file__).resolve().parent
     config_root = root / 'config'
-    pet_file = config_root / 'pets.local.json'
-    if not pet_file.is_file():
-        pet_file = config_root / 'pets.json'
-    settings = json.loads(pet_file.read_text(encoding="utf-8"))
-    pets = settings['pets']
-    print(f'[pet_guard] Pet profiles: {pet_file.name}', flush=True)
+    pet_file = profile_path(root)
+    pets = effective_pets(pet_file, DATA / 'permissions.json')
+    print(f'[pet_guard] Pet profiles: {pet_file.resolve()}', flush=True)
     settings = json.loads((config_root / 'policy.json').read_text(encoding='utf-8'))
     zone = settings['zone']
     if len(zone) != 4 or not (0 <= zone[0] < zone[2] <= 1 and 0 <= zone[1] < zone[3] <= 1):
@@ -172,18 +224,7 @@ def identity_config():
         if type(pet['allowed']) is not bool:
             raise ValueError('allowed must be boolean')
         if not pet['allowed']:
-            paths = []
-            for field in ('enter_wav', 'exit_wav'):
-                filename = pet[field]
-                if Path(filename).name != filename or not filename.endswith('.wav'):
-                    raise ValueError('Expected a WAV filename')
-                path = root / 'sounds' / filename
-                if not path.is_file() and pet_file.name == 'pets.local.json':
-                    fallback = 'unauthorized_entry.wav' if field == 'enter_wav' else 'approved_exit.wav'
-                    print(f'[pet_guard] {name}: missing {filename}; using generic {fallback}', flush=True)
-                    path = root / 'sounds' / fallback
-                paths.append(path)
-            sounds[name] = paths
+            sounds[name] = cue_paths(root, pet)
     if not names or template.count("{{PETS_JSON}}") != 1 or 'center_1000' not in template:
         raise ValueError("Invalid configuration")
     profiles = [{k: pet[k] for k in ('name', 'species', 'colors', 'size', 'description')} for pet in pets]
@@ -195,13 +236,14 @@ def identity_config():
     defaults = dict(warning_margin=0.03, entry_frames=1, exit_frames=3,
                     retry_seconds=0.5, identity_refresh_seconds=5.0,
                     disappearance_seconds=1.5, disappearance_frames=8,
-                    min_request_interval_seconds=3.0, max_requests_per_minute=12)
+                    min_request_interval_seconds=3.0, max_requests_per_minute=12,
+                    single_pet_confidence=SINGLE_PET_CONFIDENCE)
     for field, default in defaults.items():
         value = policy.get(field, default)
         limit = {'warning_margin': (0,.2), 'retry_seconds': (.25,60),
                  'identity_refresh_seconds': (1,60), 'disappearance_seconds': (1,30),
                  'disappearance_frames': (2,120), 'min_request_interval_seconds': (.5,120),
-                 'max_requests_per_minute': (1,120)}.get(field, (1,10))
+                 'max_requests_per_minute': (1,120), 'single_pet_confidence': (.80,1)}.get(field, (1,10))
         if type(value) not in (int, float) or not limit[0] <= value <= limit[1]:
             raise ValueError('Invalid policy setting')
         if (field.endswith('_frames') or field == 'max_requests_per_minute') and type(value) is not int:
@@ -212,7 +254,10 @@ def identity_config():
 
 def snapshot(frame):
     # Encode once, before drawing the zone, names or YOLO boxes.
-    jpeg = bytes(frame.to_jpeg(quality=90).to_bytes())
+    encoded = frame.to_jpeg(quality=90)
+    if encoded is None:
+        raise ValueError('Encoder returned no image')
+    jpeg = bytes(encoded.to_bytes())
     if not jpeg or len(jpeg) > 512 * 1024:
         raise ValueError('Invalid JPEG size')
     return jpeg
@@ -234,7 +279,7 @@ def parse_identity(text, names):
         if not (isinstance(center, list) and len(center) == 2 and
                 all(type(n) in (int, float) and 0 <= n <= 1000 for n in center)):
             center = None
-        results.append((name, status, center))
+        results.append((name, status, center, pet['confidence']))
     return results, 'No pets' if not results else ''
 
 
@@ -277,15 +322,29 @@ def identify(jpeg, key, config):
     ]
     body = json.dumps({"model": VLM, "temperature": 0, "max_tokens": 512,
                        "messages": [{"role": "user", "content": content}]})
+    phase = 'connect'
+    # A scene older than 12s cannot authorize a cue. Don't knowingly upload
+    # one after a slow DNS lookup, or spend another 15s awaiting its reply.
+    deadline = start_time + 10
+    def remaining():
+        left = deadline - time.perf_counter()
+        if left <= 0:
+            raise TimeoutError()
+        return left
+
     try:
-        conn = http.client.HTTPSConnection("api.modelbest.cn", timeout=15, context=tls_context())
+        conn = http.client.HTTPSConnection("api.modelbest.cn", timeout=min(4, remaining()), context=tls_context())
         try:
             prepared = time.perf_counter()
             conn.connect()
             connected = time.perf_counter()
+            conn.sock.settimeout(remaining())
+            phase = 'send'
             conn.request("POST", "/v1/chat/completions", body, {
                 "Authorization": "Bearer " + key, "Content-Type": "application/json"})
             uploaded = time.perf_counter()
+            phase = 'response'
+            conn.sock.settimeout(remaining())
             with conn.getresponse() as response:
                 if response.status != 200:
                     status = f"HTTP {response.status}"
@@ -295,7 +354,11 @@ def identify(jpeg, key, config):
                             status += f' retry_after={delay:.1f}'
                     print(f'[pet_guard] MAP: {status}', flush=True)
                 else:
+                    conn_timeout = remaining()
+                    if conn.sock is not None:
+                        conn.sock.settimeout(conn_timeout)
                     reply = json.loads(response.read(65536))
+                    remaining()
                     result = parse_identity(reply['choices'][0]['message']['content'], names)
                     end = time.perf_counter()
                     timing(f'prepare={prepared-start_time:.3f}s connect={connected-prepared:.3f}s '
@@ -305,7 +368,7 @@ def identify(jpeg, key, config):
         finally:
             conn.close()
     except TimeoutError:
-        status = "Timeout"
+        status = f'Timeout ({phase})'
     except ssl.SSLError:
         status = "TLS error"
     except (OSError, http.client.HTTPException):
@@ -451,6 +514,130 @@ def zone_geometry(bounds, width, height, margin, policy):
     return zone, approach
 
 
+class PetSettings:
+    """One paged, opaque pet card; edits only the active profile's allowed boolean."""
+    def __init__(self, root):
+        self.root = root
+        self.path = profile_path(root)
+        self.permissions = DATA / 'permissions.json'
+        self.pets = effective_pets(self.path, self.permissions)
+        if not self.pets or any(not isinstance(p, dict) or not isinstance(p.get('name'), str)
+                                or type(p.get('allowed')) is not bool for p in self.pets):
+            raise ValueError('Invalid profiles')
+        self.index = 0
+        self.menu = False
+        self.notice = ''
+        self.dirty = True
+
+    @property
+    def pet(self):
+        return self.pets[self.index]
+
+    def set_allowed(self, value, sounds):
+        data = json.loads(self.path.read_text(encoding='utf-8'))
+        name = self.pet['name']
+        matches = [p for p in data['pets'] if p['name'] == name]
+        if len(matches) != 1:
+            raise ValueError('Profile changed')
+        paths = None if value else cue_paths(self.root, matches[0])
+        if paths:
+            for path in paths:
+                wav_pcm(path)
+        values = permission_overrides(self.permissions)
+        values[name] = value
+        self.permissions.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile('w', dir=self.permissions.parent, encoding='utf-8', delete=False) as out:
+                temp = out.name
+                json.dump(values, out, ensure_ascii=False, indent=2)
+                out.write('\n'); out.flush(); os.fsync(out.fileno())
+            os.replace(temp, self.permissions)
+            directory = os.open(self.permissions.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if temp and os.path.exists(temp):
+                os.unlink(temp)
+        if permission_overrides(self.permissions).get(name) is not value:
+            raise ValueError('Permission read-back mismatch')
+        self.pet['allowed'] = value
+        if value:
+            sounds.pop(name, None)
+        else:
+            sounds[name] = paths
+        print(f'[pet_guard] Permission verified: {name} allowed={value} path={self.permissions.resolve()}', flush=True)
+
+    def tap(self, x, y, sounds):
+        self.dirty = True
+        if x >= 520 and y < 56:
+            return 'back'
+        if self.menu:
+            self.menu = False
+            if 390 <= x < 620 and 285 <= y < 381:
+                try:
+                    self.set_allowed(y < 333, sounds)
+                    self.notice = '已保存 · 重启后仍保留'
+                except (OSError, ValueError, TypeError, KeyError, wave.Error, EOFError) as error:
+                    print(f'[pet_guard] Permission not verified: {self.permissions.resolve()} ({type(error).__name__})', flush=True)
+                    self.notice = '未保存 · 请检查配置和声音文件'
+            return
+        if 390 <= x < 620 and 234 <= y < 283:
+            self.menu = True
+        elif y >= 422:
+            if x < 170:
+                self.index = max(0, self.index - 1)
+            elif x >= 470:
+                self.index = min(len(self.pets)-1, self.index + 1)
+            self.notice = ''
+
+    def avatar(self, canvas, image, fmt):
+        name = self.pet['name']
+        folder = (self.root / 'pet_images').resolve()
+        filenames = [self.pet['avatar']] if self.pet.get('avatar') else [name+ext for ext in ('.jpg','.png','.jpeg')]
+        for filename in filenames:
+            if not isinstance(filename, str) or Path(filename).name != filename:
+                continue
+            path = (folder / filename).resolve()
+            if path.parent != folder or not path.is_file():
+                continue
+            try:
+                thumb = image.load(str(path)).resize(144,144,image.Fit.FIT_COVER).to_format(fmt)
+                canvas.draw_image(24,72,thumb)
+                return
+            except (OSError, RuntimeError, AttributeError, ValueError):
+                continue
+        # Draw a default paw avatar locally; no bundled or network image needed.
+        mint = image.Color.from_rgb(166,247,215)
+        canvas.draw_rect(24,72,144,144,image.Color.from_rgb(15,88,76),-1)
+        for x,y,r in [(96,159,29),(56,131,10),(80,112,11),(109,112,11),(133,131,10)]:
+            canvas.draw_circle(x,y,r,mint,-1)
+
+    def render(self, image, fmt):
+        c = image.Image(WIDTH,HEIGHT,fmt,bg=image.Color.from_rgb(12,36,34))
+        accent = image.Color.from_rgb(18,104,89)
+        def text(x,y,value,wrap=False):
+            c.draw_string(x,y,str(value),image.COLOR_WHITE,font='pet',wrap=wrap)
+        def button(x,y,w,h,label):
+            c.draw_rect(x,y,w,h,accent,-1); text(x+12,y+10,label)
+        text(24,15,'宠物设置'); button(520,4,112,48,'返回')
+        self.avatar(c,image,fmt)
+        p = self.pet
+        text(192,72,p['name']); text(192,112,'种类: '+str(p.get('species','')))
+        text(192,150,'体型: '+str(p.get('size','')))
+        text(192,185,'颜色: '+', '.join(map(str,p.get('colors',[]))),True)
+        text(24,244,'允许进入守护区域'); button(390,234,230,49,('允许' if p['allowed'] else '不允许')+'  ▼')
+        text(24,297,'描述: '+str(p.get('description','')),True)
+        c.draw_rect(0,384,WIDTH,96,image.Color.from_rgb(12,36,34),-1)
+        text(24,387,self.notice); button(8,422,160,52,'上一只'); button(472,422,160,52,'下一只')
+        text(280,437,f'{self.index+1} / {len(self.pets)}')
+        if self.menu:
+            button(390,285,230,48,'允许'); button(390,333,230,48,'不允许')
+        return c
+
+
 def overlay(image, fmt, message, playing, detector_status, armed, api_status='API 就绪',
             editor_state=(False, False, None)):
     """Create the transparent status layer shown above the camera preview."""
@@ -468,6 +655,8 @@ def overlay(image, fmt, message, playing, detector_status, armed, api_status='AP
     title = '绘制中 · 拖动后确认' if editor_state[1] else ('看守中' if armed else '待机')
     canvas.draw_string(8, 8, title, mint, font='pet', wrap=False)
     canvas.draw_string(300, 8, api_status, mint, font='pet', wrap=False)
+    canvas.draw_rect(544,1,94,38,green,-1)
+    canvas.draw_string(552,8,'⚙ 设置',image.COLOR_WHITE,font='pet',wrap=False)
     ready, drawing, rect = editor_state
     labels = ('重置区域' if ready else '绘制区域',
               '停止看守' if armed else ('开始看守' if ready else '请先绘制'))
@@ -563,7 +752,7 @@ class LocalDetector:
                 result = clipped_box(result, frame.width(), frame.height())
                 if result:
                     results.append(result)
-        return sorted(results, key=lambda box: box['score'], reverse=True)[:MAX_DETECTIONS]
+        return filter_pet_boxes(results)
 
 
 def clipped_box(box, width, height):
@@ -579,6 +768,23 @@ def overlap(a, b):
         return max(0, min(a[axis]+a[size], b[axis]+b[size]) - max(a[axis], b[axis]))
     area = span('x', 'w') * span('y', 'h')
     return area / max(1, a['w']*a['h'] + b['w']*b['h'] - area)
+
+
+def filter_pet_boxes(boxes):
+    """Drop only weak near-identical hypotheses for an already strong box.
+
+    The lower YOLO cutoff helps ByteTrack during misses but a competing class
+    on almost identical pixels isn't independent crossing evidence. Keep all
+    strong competitors and weaker boxes with genuinely different extents.
+    """
+    kept = []
+    for box in sorted(boxes, key=lambda b: b['score'], reverse=True):
+        if box['score'] < MIN_SCORE and any(b['score'] >= MIN_SCORE and overlap(b, box) >= .85 for b in kept):
+            continue
+        kept.append(box)
+        if len(kept) == MAX_DETECTIONS:
+            break
+    return kept
 
 
 def touches_zone(box, zone, margin=0):
@@ -645,6 +851,8 @@ class Track:
         self.inside = False
         self.streak = 0
         self.visit = 0
+        self.ambiguous_at = -1.0
+        self.missed_at = -1.0
         self.warned = False
         self.name = self.candidate = 'unknown'
         self.attempts = 0
@@ -693,11 +901,9 @@ class Track:
                 # Don't start fresh cloud checks while the pet is walking away.
                 self.attempts = 2
                 self.retry = 0
-                self.candidate = 'unknown'
-                self.last_evidence = None
                 self.first_inside = None
-                if not self.warned:
-                    self.name = 'unknown'
+                # Zone membership changed, not necessarily the animal. Guard
+                # invalidates restricted identities on exit below.
 
 
 class Guard:
@@ -759,6 +965,9 @@ class Guard:
                      key=lambda p: p.seen, reverse=True)[:MAX_TRACKS]
         by_id = {p.number: p for p in old}
         assignments = self.tracker.update(boxes)
+        # A weak observation of another previously established track can still
+        # indicate a crossing. An uncorroborated rescue box cannot prove one.
+        credible = {i for n, i in assignments if n in by_id}
         visible = []
         for number, i in assignments:
             box = boxes[i]
@@ -766,20 +975,44 @@ class Guard:
             if pet is None:
                 pet = Track(number, box, now)
                 LOG.info('New track=%d existing=%d', pet.number, len(old))
-            if any(i != k and overlap(box, other) > 0.35 for k, other in enumerate(boxes)):
+            # Only two credible detections can invalidate personalized evidence.
+            # Keep every raw box for conservative absence and scene matching.
+            if box['score'] < MIN_SCORE and i not in credible:
+                continue
+            competitor = next((other for k, other in enumerate(boxes) if i != k
+                               and (other['score'] >= MIN_SCORE or k in credible)
+                               and overlap(box, other) > 0.35), None)
+            if competitor is not None:
                 # Keep native continuity, but invalidate personalized evidence.
+                if pet in old and pet.ambiguous_at < pet.seen:
+                    LOG.info('Overlap track=%d boxes=%s/%.2f and %s/%.2f IoU=%.2f', number,
+                             box['label'], box['score'], competitor['label'], competitor['score'], overlap(box, competitor))
                 pet.name = pet.candidate = 'unknown'
                 pet.last_evidence = None
                 pet.visit += 1
+                pet.ambiguous_at = now
+                continue
+            if any(k != i and overlap(box, other) > .35 for k, other in enumerate(boxes)):
+                # Weak-only competition: await a clean frame before acting,
+                # without losing the identity of a strongly observed native ID.
+                if pet in old and box['score'] >= MIN_SCORE:
+                    pet.seen = now
                 continue
             if box['score'] < MIN_SCORE:
                 # ByteTrack may rescue the ID with this detection, but it is
                 # insufficient evidence for zone decisions or cloud association.
                 continue
+            previous_visit = pet.visit
             pet.update(box, now, zone, self.approach, self.entry_frames, self.exit_frames)
+            if pet.visit != previous_visit and (pet.candidate in self.sounds or pet.name in self.sounds):
+                pet.candidate = 'unknown'
+                pet.last_evidence = None
+                if not pet.warned:
+                    pet.name = 'unknown'
             visible.append(pet)
         missing = [p for p in old if p not in visible]
         for p in missing:
+            p.missed_at = now
             p.streak = 0
             p.clear_frames = 0
             p.first_clear = None
@@ -802,22 +1035,28 @@ class Guard:
             return 'track lost or ambiguous'
         if now-sent > 12:
             return 'snapshot expired'
-        if automatic and pet.visit != visit:
-            return 'visit changed'
-        if automatic and not self.eligible_position(pet):
+        if pet.ambiguous_at >= sent:
+            return 'overlap since capture'
+        # Names here have already passed the configured-name/species validator.
+        allowed_identity = name != 'unknown' and name not in self.sounds
+        if automatic and pet.visit != visit and not allowed_identity:
+            return 'zone visit changed'
+        if automatic and not allowed_identity and not self.eligible_position(pet):
             return 'outside approach'
         if name != 'unknown' and any(other is not pet and other.name == name for other in self.tracks):
             return 'name already tracked'
         return ''
 
-    def accept(self, pet, visit, sent, now, name, automatic):
+    def accept(self, pet, visit, sent, now, name, automatic, strong_single=False):
         if self.rejection(pet, visit, sent, now, name, automatic):
             return False
+        conflict = any(old not in ('unknown', name) for old in (pet.name, pet.candidate))
         if automatic and pet.name != 'unknown' and name != pet.name:
             # Never act on a previous identity after contradictory evidence.
             pet.name = 'unknown'
             pet.warned = False
-        if not automatic or name == pet.candidate:
+        if (not automatic or name == pet.candidate or
+                (strong_single and not conflict and pet.missed_at < sent and pet in self.last_visible)):
             pet.name = name
         pet.candidate = name
         pet.last_evidence = sent
@@ -833,6 +1072,9 @@ class Guard:
     def candidates(self, visible, now):
         if now < self.request_deadline(now):
             return []
+        return self.due_tracks(visible, now)
+
+    def due_tracks(self, visible, now):
         candidates = [p for p in visible if self.eligible_position(p) and
                 (p.inside or p.near_frames >= 2 or (self.awaiting_exit and p.clear_frames >= self.exit_frames))
                 and (p.name == 'unknown' or p.last_evidence is None
@@ -871,7 +1113,7 @@ class Guard:
     def observe_scene(self, results, captured, now):
         if now-captured > 12:
             return
-        for name, _, _ in results:
+        for name, *_ in results:
             names = list(self.awaiting_exit) if name == 'unknown' else [name]
             for known in names:
                 # An old photo cannot erase absence already measured since it.
@@ -958,7 +1200,7 @@ def match_scene(results, boxes, width, height):
     # Compare with ALL original boxes, even those outside the zone. Never
     # assign by response order, or guess when two pets share one box.
     matches = {}
-    for name, _, center in results:
+    for name, _, center, *_ in results:
         if center is None:
             continue
         x, y = center[0] * width / 1000, center[1] * height / 1000
@@ -967,6 +1209,19 @@ def match_scene(results, boxes, width, height):
         for i in hits:
             matches[i] = name if len(hits) == 1 and i not in matches else 'unknown'
     return matches
+
+
+def strong_single_match(results, boxes, profiles, width, height, threshold=SINGLE_PET_CONFIDENCE):
+    if len(results) != 1 or len(boxes) != 1:
+        return False
+    name, _, center, score = results[0]
+    b = boxes[0]
+    if (name == 'unknown' or profiles.get(name) != b['label'] or center is None
+            or score < threshold or b['score'] < MIN_SCORE):
+        return False
+    x, y = center[0]*width/1000, center[1]*height/1000
+    return (b['x']+.1*b['w'] <= x <= b['x']+.9*b['w'] and
+            b['y']+.1*b['h'] <= y <= b['y']+.9*b['h'])
 
 
 def draw_detections(frame, tracks, image, zone):
@@ -983,7 +1238,8 @@ def draw_detections(frame, tracks, image, zone):
         mw, mh = min(6,w), min(5,h)
         frame.draw_rect(x+(w-mw)//2, y+h-mh, mw, mh, color, -1)
         state = 'ZONE' if pet.present else 'OUT'
-        text = f'#{pet.number} {pet.name} {state} {item["score"]:.2f}'
+        label = pet.name if pet.name != 'unknown' or pet.candidate == 'unknown' else f'{pet.candidate}?'
+        text = f'#{pet.number} {label} {state} {item["score"]:.2f}'
         frame.draw_string(x, max(4, y - 24), text, color, font="pet", wrap=False)
 
 
@@ -1080,6 +1336,7 @@ def run():
         stage = 'startup'
         stalled = False
         request = playback = None
+        settings_page = None
         stop = threading.Event()
         speaker = resources.enter_context(ThreadPoolExecutor(max_workers=1))
         network = resources.enter_context(ThreadPoolExecutor(max_workers=1))
@@ -1123,8 +1380,35 @@ def run():
                 stage = 'touch'
                 touch_state = hardware.call('touch', touch.read)
                 x, y, down = touch_state if touch_state is not None else (0, 0, pressed)
-                tapped = down and not pressed and BUTTON_TOP <= y < HEIGHT and 0 <= x < WIDTH
+                touch_start = down and not pressed and 0 <= x < WIDTH and 0 <= y < HEIGHT
+                tapped = touch_start and y >= BUTTON_TOP
                 pressed = down
+                if settings_page is not None:
+                    if touch_start and settings_page.tap(x,y,sounds) == 'back':
+                        settings_page = None
+                        previous, next_overlay = None, 0
+                        last_frame = now
+                    else:
+                        if settings_page.dirty:
+                            def show_settings():
+                                layer.show(settings_page.render(image, layer.format()))
+                                return True
+                            settings_page.dirty = not hardware.call('settings display', show_settings)
+                        time.sleep(.02)
+                        continue
+                elif touch_start and x >= 544 and y < HEADER_HEIGHT and not editor.anchor:
+                    armed = False
+                    stop.set()
+                    stop = threading.Event()
+                    guard.reset_session()
+                    editor.cancel()
+                    try:
+                        settings_page = PetSettings(Path(__file__).resolve().parent)
+                        settings_page.notice = '看守已停止 · 修改后自动保存'
+                    except (OSError, ValueError, KeyError, TypeError):
+                        print('[pet_guard] Cannot open pet settings; check config directory', flush=True)
+                    previous, next_overlay = None, 0
+                    continue
                 if editor.drawing:
                     editor.touch(x,y,down)
                     if tapped:
@@ -1205,7 +1489,7 @@ def run():
                                 results, status = [], 'API worker failed'
                             finally:
                                 del completed
-                            LOG.info('Scene finished count=%d elapsed=%.1fs', len(results), now-sent)
+                            LOG.info('Scene finished status=%s count=%d elapsed=%.1fs', status or 'OK', len(results), now-sent)
                             guard.api_outcome(status, now)
                             if generation != guard.generation:
                                 LOG.info('Obsolete session response ignored')
@@ -1218,18 +1502,26 @@ def run():
                             for target, visit, index in targets:
                                 if generation != guard.generation or status not in ('', 'No pets'):
                                     continue
-                                name = matches.get(index, 'unknown')
-                                if guard.accept(target, visit, sent, now, name, automatic):
+                                if index not in matches:
+                                    print(f'[pet_guard] #{target.number} no associated VLM observation', flush=True)
+                                    continue
+                                name = matches[index]
+                                strong = (len(visible) == 1 and visible[0] is target and
+                                          len(detections) == 1 and target.box['label'] == config[1].get(name) and
+                                          strong_single_match(results, original_boxes, config[1], camera_width, camera_height,
+                                                              policy.get('single_pet_confidence', SINGLE_PET_CONFIDENCE)))
+                                if guard.accept(target, visit, sent, now, name, automatic, strong_single=strong):
                                     if automatic and name == 'unknown':
                                         target.retry = now + guard.retry_seconds
                                     visibility = '' if target in visible else ' (retained track; audio waits for visibility)'
-                                    print(f'[pet_guard] #{target.number} matched: {name}{visibility}', flush=True)
+                                    phase = 'confirmed' if target.name != 'unknown' else ('candidate 1/2' if name != 'unknown' else 'uncertain')
+                                    print(f'[pet_guard] #{target.number} {phase}: {name}{visibility}', flush=True)
                                 else:
                                     reason = guard.rejection(target, visit, sent, now, name, automatic)
                                     print(f'[pet_guard] #{target.number} snapshot only: {reason or "not visible"}', flush=True)
-                            for _, detail, center in results:
+                            for _, detail, center, *_ in results:
                                 print('[pet_guard] Scene:', detail, center, flush=True)
-                            summary = ' | '.join(name for name, _, _ in results)
+                            summary = ' | '.join(row[0] for row in results)
                             if len(results) == 1:
                                 summary = results[0][1]
                             message = status if status and status != 'No pets' else '快照: ' + (summary or status)
@@ -1275,6 +1567,7 @@ def run():
                                 print('[pet_guard]', message, flush=True)
                             except Exception as error:
                                 LOG.error('Frame submission failed: %s', type(error).__name__)
+                                print(f'[pet_guard] Frame submission failed at {stage}: {type(error).__name__}; no request submitted', flush=True)
                                 message = '截图失败 · 请重试'
                             next_overlay = 0
                         if not editor.drawing:
@@ -1307,9 +1600,9 @@ def run():
                     label = 'API 就绪' if armed else 'API 待机'
                     if request:
                         label = f'API 识别 {int(now-submitted)}s'
-                    elif now < guard.scene_retry:
+                    elif armed and now < guard.scene_retry:
                         label = f'API重试 {int(guard.scene_retry-now)+1}s'
-                    elif now < guard.request_deadline(now):
+                    elif armed and now < guard.request_deadline(now) and guard.due_tracks(guard.last_visible, now):
                         label = f'API冷却 {int(guard.request_deadline(now)-now)+1}s'
                     state = (message, playback is not None, detector_status, armed, label,
                              (editor.ready, editor.drawing, editor.rect))

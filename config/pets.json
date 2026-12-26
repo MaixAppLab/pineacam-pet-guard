@@ -1,32 +1,48 @@
 {
   "pets": [
     {
-      "name": "cat-1",
+      "name": "mooncake",
       "allowed": true,
+      "enter_wav": "mooncake_no.wav",
+      "exit_wav": "mooncake_good.wav",
       "species": "cat",
-      "colors": ["gray", "white", "silver"],
+      "colors": [
+        "gray",
+        "white",
+        "silver"
+      ],
       "size": "small",
-      "description": "Describe this cat's characteristic appearance here."
+      "description": "A small silver-gray and white tabby cat."
     },
     {
-      "name": "dog-1",
+      "name": "gougou",
       "allowed": false,
-      "enter_wav": "unauthorized_entry.wav",
-      "exit_wav": "approved_exit.wav",
+      "enter_wav": "gougou_no.wav",
+      "exit_wav": "gougou_good.wav",
       "species": "dog",
-      "colors": ["black", "dark_gray", "tan", "brown"],
+      "colors": [
+        "black",
+        "dark_gray",
+        "tan",
+        "brown"
+      ],
       "size": "small",
-      "description": "Describe this dog's characteristic appearance here."
+      "description": "A small shaggy dog with predominantly black and dark-gray fur and tan/brown areas."
     },
     {
-      "name": "dog-2",
+      "name": "maomao",
       "allowed": false,
-      "enter_wav": "unauthorized_entry.wav",
-      "exit_wav": "approved_exit.wav",
+      "enter_wav": "maomao_no.wav",
+      "exit_wav": "maomao_good.wav",
       "species": "dog",
-      "colors": ["light_brown", "light_tan", "light_golden", "white"],
+      "colors": [
+        "cream",
+        "light_brown",
+        "light_tan",
+        "white"
+      ],
       "size": "small",
-      "description": "Describe this dog's characteristic appearance here."
+      "description": "A small shaggy dog with predominantly cream and light-tan fur, light-brown and white areas."
     }
   ]
 }

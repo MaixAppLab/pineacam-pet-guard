@@ -6,7 +6,7 @@ An extensible MaixCAM2 / 松果CAM example combining local YOLO detection, MAP M
 
 Start with photos/videos, Guard OFF and a conservative zone. Verify the actual yellow boundary, dog identification, allowed-pet behavior, entry cue and exit cue before testing around animals. Bounding-box/zone checks are approximate. False identification or sustained detector failure can still cause a false warning or praise.
 
-This public repository contains generic example profiles only. Never commit
+Pet profiles are stored in the version-controlled `config/pets.json`. Never commit
 `.env`, API keys, logs or private pet photos. The API key is read locally and
 used only in the MAP Authorization header, never in the prompt.
 
@@ -54,7 +54,7 @@ dependencies, model files, credentials or policy migration are introduced.
 
 ### Request scheduling (v0.7.1)
 
-The local personal override `config/pets.local.json` takes precedence. Startup
+The app loads `config/pets.json`. Startup
 prints the selected filename. HTTP 429 means the API rejected usage; it is not
 a pet-identification result. Consult the MAP account's quota/model limits if
 429 persists. Defaults below are app-side starting values, not MAP guarantees:
@@ -79,24 +79,20 @@ setup, but connections still close per request. Local warnings for confirmed
 visible tracks continue during API cooldown. Cold-start identity takes at least
 two requests and may be delayed further by the rolling budget or service limits.
 
-For temporary personal testing, an ignored `config/pets.local.json` overrides
-`config/pets.json`. Personal dog WAV paths may be set there. If such a WAV is
+Set personal dog WAV filenames in `config/pets.json`. If such a WAV is
 missing, the loader logs a warning and uses the generic cue. Put recordings
-in `sounds/` as 24 kHz mono 16-bit PCM. The local test profile and named dog
-recordings are excluded from packaging and Git. Remove the override to return
-to generic profiles. A box marked ZONE overlaps the warning boundary; OUT does
+in `sounds/` as 24 kHz mono 16-bit PCM. Named test recordings remain untracked.
+A box marked ZONE overlaps the warning boundary; OUT does
 not. Overlap includes a pet box surrounding the entire zone. A ZONE box still
 needs confirmed identity and entry state before audio is eligible.
 
-Edit `config/pets.json` and `config/policy.json` while developing. MaixPy
+Edit `config/pets.json` and `config/policy.json` while developing.
 MaixPy resolves them relative to `main.py` in the project's `config/` folder.
 Future reference images are reserved under
 `pet_images/`. The API key is separate in the ignored local `.env` file:
 
-The `pet_images/` folder is reserved for future reference photos per pet. The
-current VLM flow does not read or upload these files yet. Photo files are
-ignored by Git; future settings UI work should associate image filenames with
-pet profiles without publishing personal images.
+The `pet_images/` folder holds optional avatars for the settings page. The
+VLM flow does not read or upload them. Photo files are ignored by Git.
 
 ```dotenv
 PET_GUARD_API_KEY=your-personal-map-key
@@ -127,6 +123,24 @@ cue files are generic speech, and can be replaced with user-recorded WAVs at
 24 kHz mono 16-bit PCM, at most 10 seconds. Choose a low volume initially.
 
 ## Run
+
+**Pet settings (v0.10.0):** tap **⚙ 设置** at the right of the header to open
+the full-screen pet cards. Opening settings disarms monitoring and discards any
+unsaved zone draft. Use 上一只 / 下一只 to browse, then select 允许 or 不允许
+from the dropdown. Changes are written immediately to the camera's persistent
+`/root/.local/share/pet_guard/permissions.json` (pet name to boolean only).
+Both guard and Settings apply these values over the defaults in `config/pets.json`; the guard uses
+the new permission when you arm it again. Other profile fields are read-only;
+cue filenames are never shown. Profiles without explicit cue filenames use
+the two generic cues when changed to not allowed. If saving or validating WAVs
+fails, the previous permission stays in effect.
+
+For avatars, put a small square JPEG or PNG in `pet_images/` next to the
+running `main.py`, named after the pet (for example `dog-1.jpg`), or set an
+optional `"avatar": "custom.png"` in its profile. A missing/unreadable image
+uses a drawn paw icon. Avatar files are private, display-only, Git-ignored and
+excluded from app packaging. Sync them separately to the board for testing.
+Back (返回) returns to the preview; settings never automatically arms guard.
 
 Run the complete project in MaixVision. The app starts disarmed. The left button
 draws/resets the zone and the right arms/disarms guard mode. Manual identification
@@ -191,7 +205,7 @@ track is lost. Audio remains sequential. The previous 1.5-second disappearance
 and eight-frame checks remain unchanged.
 
 - YOLO11 runs locally. MiniCPM-V receives one full-frame JPEG per sequential request and returns all visible pet names and approximate centers.
-- Two matching identity results are required before the name is used for guard actions. A single cloud result takes around one second on the tested connection, so first entry after a cold start can be slower.
+- A tentative name appears with `?`. Normally two matching identity results are required. A solitary uninterrupted track can confirm on one reply at or above `single_pet_confidence` (default 0.90; range 0.80–1.00) if its capture-time center is comfortably inside the only detection, both capture and current YOLO species agree with the profile, and no previous name conflicts. Confidence is model-reported, not a guarantee. Stale/lost/ambiguous replies cannot take this shortcut. A timeout or an unmatched VLM center supplies no new identity evidence.
 - The box/zone test is approximate. Entry can be configured for one frame and exit for several frames.
 - A warned pet receives the exit cue if its box is visibly outside the expanded zone for the configured exit frames, or if it is absent for both the configured duration and processed-frame count. Unknown/ambiguous detections, processing errors and camera stalls reset absence. Sustained detector failure can still cause false praise.
 - Warning/praise state is in memory for the guard session only. Stopping guard or restarting the app clears it. There is no guarantee a physical sound was heard.
@@ -200,6 +214,25 @@ and eight-frame checks remain unchanged.
   back to your local project if you want to preserve it across redeployments.
 
 ## Diagnostics
+
+In v0.10.4, weak recovery boxes alone do not erase an existing track's VLM
+evidence. Overlapping boxes still block live cues until clear; another strong
+box or a weak box supporting a second established track still invalidates
+evidence at a crossing. MAP outcomes are written to guard.log as `status=...`;
+timeouts include the phase. The connect socket timeout is 4 s, followed by a
+remaining-time budget based on 10 s from worker start. This is not a hard
+deadline for OS DNS resolution. A slow resolution/connection that consumes
+the budget skips the upload instead of submitting a stale image.
+
+Settings edits affect the persistent permissions file **on the board**, not the Mac checkout.
+`Permission verified: <name> allowed=True path=...` identifies the exact file
+after read-back. Replacing MaixVision's temporary script directory no longer
+replaces the permissions. Pet names are the keys: a renamed pet uses its profile
+default until edited. Older temporary edits are not migrated; choose the desired
+value once after upgrading. `candidate 1/2` is not
+a confirmed identity. A same-track allowed pet may retain evidence across an
+ordinary boundary crossing; `overlap since capture` is deliberately rejected.
+API冷却 is displayed only when pacing is holding back an eligible observation.
 
 Version 0.9.1 checks the status of each native audio write. Console output
 distinguishes Audio start, Audio completed/interrupted and cue completion.
