@@ -1,5 +1,7 @@
 import unittest
 import sys
+import json
+import tempfile
 from concurrent.futures import Future
 from contextlib import nullcontext
 from pathlib import Path
@@ -12,9 +14,77 @@ def box(x, y=100):
     return dict(x=x, y=y, w=80, h=80, label='dog', score=.92)
 
 
+class PolicyTrackerDouble:
+    """Deterministic host policy fixture, NOT a ByteTrack implementation."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.boxes = {}
+        self.serial = 0
+        self.tick = 0
+
+    def update(self, boxes):
+        self.tick += 1
+        old = {n:b for n,(b,t) in self.boxes.items() if self.tick-t < 10}
+        used = set()
+        assigned = []
+        for i,b in enumerate(boxes):
+            matches = [(main.overlap(b,p), n) for n,p in old.items() if n not in used]
+            score,n = max(matches, default=(0,0))
+            if score < .15:
+                self.serial += 1
+                n = self.serial
+            used.add(n)
+            self.boxes[n] = b,self.tick
+            assigned.append((n,i))
+        return assigned
+
+
+class NativeAdapterTests(unittest.TestCase):
+    def test_audio_write_status_checked(self):
+        maix = MagicMock()
+        maix.err.Err.ERR_NONE = 0
+        audio = MagicMock()
+        stop = MagicMock()
+        stop.is_set.return_value = False
+        stop.wait.return_value = False
+        with patch.dict(sys.modules, maix=maix), patch.object(main, 'wav_pcm', return_value=bytes(3840)):
+            audio.Player.return_value.play.return_value = 0
+            self.assertTrue(main.play_audio(audio, Path('test.wav'),35,stop))
+            self.assertEqual(audio.Player.return_value.play.call_count,2)
+            audio.Player.return_value.play.return_value = 1
+            self.assertRaises(RuntimeError,main.play_audio,audio,Path('test.wav'),35,stop)
+            audio.Player.return_value.reset.assert_called_once()
+
+    def test_documented_native_api_and_lost_tracks(self):
+        module = MagicMock()
+        obj = lambda x: type('Box',(),dict(x=x,y=100,w=80,h=80))()
+        track = lambda n,x,lost=False: type('NativeTrack',(),dict(id=n,lost=lost,history=[obj(x)]))()
+        engine = module.ByteTracker.return_value
+        engine.update.return_value = [track(8,100),track(9,350),track(10,500,True)]
+        tracker = main.NativeByteTracker(module)
+        self.assertEqual(tracker.update([box(350),box(100)]),[(8,1),(9,0)])
+        self.assertEqual(module.Object.call_args_list[0].args,(350,100,80,80,0,.92))
+        engine.update.return_value = [track(8,100)]
+        self.assertEqual(tracker.update([]),[])
+        tracker.reset()
+        self.assertEqual(module.ByteTracker.call_count,2)
+
+    def test_ambiguous_mapping_is_not_a_live_observation(self):
+        module = MagicMock()
+        native = MagicMock(id=7,lost=False)
+        native.history = [type('Box',(),dict(x=100,y=100,w=80,h=80))()]
+        module.ByteTracker.return_value.update.return_value = [native]
+        self.assertEqual(main.NativeByteTracker(module).update([box(100),box(100)]),[])
+
+
 class GuardTests(unittest.TestCase):
     def setUp(self):
-        self.guard = main.Guard({'a': ['no', 'good'], 'b': ['no2', 'good2']})
+        self.native_patch = patch.object(main,'NativeByteTracker',PolicyTrackerDouble)
+        self.native_patch.start()
+        self.addCleanup(self.native_patch.stop)
+        self.guard = main.Guard({'a': ['no', 'good'], 'b': ['no2', 'good2']}, disappearance_seconds=3)
         self.now = 0
 
     def frames(self, *boxes, count=3):
@@ -212,8 +282,9 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(pet.attempts, 2)
 
     def test_assets(self):
-        with patch.object(main, 'DATA', Path(__file__).parent):
-            (prompt, names), zone, sounds, volume, margin, policy = main.identity_config()
+        (prompt, names), zone, sounds, volume, margin, policy = main.identity_config()
+        self.assertEqual(len(names), 3)
+        self.assertEqual(zone, [.25,.35,.75,.82])
         self.assertNotIn('allowed', prompt)
         self.assertNotIn('enter_wav', prompt)
         for pair in sounds.values():
@@ -261,50 +332,6 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(io.call('camera', read), 'frame')
         self.assertFalse(io.failures)
 
-    def manual_loop(self, boxes, times, finish_at=None, replies=None):
-        hw = MagicMock()
-        screen = hw.display.Display.return_value
-        screen.width.return_value, screen.height.return_value = 640, 480
-        hw.app.need_exit.side_effect = [False] * len(times) + [True]
-        hw.touchscreen.TouchScreen.return_value.read.side_effect = [(310, 440, i%2 == 0) for i in range(len(times))]
-        detector = MagicMock(error='')
-        detector.model.input_width.return_value = 640
-        detector.model.input_height.return_value = 480
-        pool = MagicMock()
-        submit = pool.__enter__.return_value.submit
-        future = Future()
-        submit.return_value = future
-        if replies:
-            def reply(fn, jpeg, *_):
-                result = Future()
-                result.set_result((replies, ''))
-                return result
-            submit.side_effect = reply
-        def detect(frame):
-            if detector.detect.call_count == finish_at:
-                future.set_exception(RuntimeError('worker failed'))
-            return [] if replies and detector.detect.call_count > 1 else boxes
-        detector.detect.side_effect = detect
-        with patch.dict(sys.modules, maix=hw), patch.object(main, '_busy_marker', nullcontext), \
-                patch.object(main, 'load_key', return_value='dummy'), patch.object(main, 'time') as clock, \
-                patch.object(main, 'LocalDetector', return_value=detector), patch.object(main, 'snapshot') as crop, \
-                patch.object(main, 'ThreadPoolExecutor', return_value=pool), patch.object(main, 'overlay') as ui:
-            clock.monotonic.side_effect = [0, *times, times[-1]+1]
-            clock.perf_counter.return_value = 0.0
-            crop.return_value = b'full frame'
-            main.run()
-            self.assertEqual(crop.call_count, submit.call_count)
-            if replies:
-                self.assertEqual(crop.call_count, 1)
-                self.assertEqual(ui.call_args.args[2], '快照: dog-one | dog-two')
-                hw.audio.Player.assert_not_called()
-            return submit.call_count, [c.args[-1] for c in ui.call_args_list]
-
-    def test_same_frame_after_both_tracks_lost(self):
-        replies = [('dog-one', 'ok', [220,290]), ('dog-two', 'ok', [610,290])]
-        self.manual_loop([box(100), box(350)], [0, 1], replies=replies)
-        self.manual_loop([box(100), box(110)], [0, 1], replies=replies)
-
     def test_scene(self):
         frame = MagicMock()
         frame.to_jpeg.return_value.to_bytes.return_value = b'full'
@@ -317,18 +344,82 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(main.match_scene(results, [box(100),box(110)], 640, 480), {0:'unknown',1:'unknown'})
         self.assertRaises(ValueError, main.parse_identity, raw, {'a':'cat'})
 
-    def test_taps_do_not_extend_search(self):
-        calls, labels = self.manual_loop([], [0,.2,.4,.6,1.9,2.1,2.3])
-        self.assertEqual(calls, 0)
-        self.assertEqual(labels[0], '寻找中')
-        self.assertEqual(labels[-1], '请稍候')
+    def test_clear_zone_praises_lost_track_without_api(self):
+        pet, = self.frames(box(180))
+        self.confirm(pet, 'a')
+        self.assertEqual(self.cue(), ('a','no'))
+        self.frames(box(10), count=2)
+        self.assertIsNone(self.cue())
+        self.frames(box(10), count=2)
+        self.assertEqual(self.cue(), ('a','good'))
+        self.assertIsNone(self.cue())
 
-    def test_duplicate_taps_and_worker_failure(self):
-        calls, labels = self.manual_loop([box(100)], [0,.3,.6,.9,1.2,1.5,1.8,2.9], 6)
-        self.assertEqual(calls, 1)
-        self.assertIn('识别中 1s', labels)
-        self.assertIn('请稍候', labels)
-        self.assertEqual(labels[-1], '识别宠物')
+    def test_clear_zone_requires_nonempty_scene_and_resets(self):
+        pet, = self.frames(box(180))
+        self.confirm(pet, 'a')
+        self.cue()
+        self.frames(box(10), count=2)
+        self.frames(box(180), count=1)
+        self.assertIsNone(self.cue())
+        self.frames(count=4)
+        self.assertIsNone(self.cue())
+        self.assertIsNone(self.guard.zone_clear_since)
+
+    def test_clear_zone_waits_if_any_box_overlaps(self):
+        pet, = self.frames(box(180))
+        self.confirm(pet,'a')
+        self.cue()
+        self.frames(box(10),box(350),count=8)
+        self.assertIsNone(self.cue())
+        self.assertIsNone(self.guard.zone_clear_since)
+
+    def test_delayed_cloud_sighting_uses_capture_time(self):
+        pet, = self.frames(box(180))
+        self.confirm(pet,'a')
+        self.cue()
+        self.frames(count=10)
+        since,count = self.guard.absence['a']
+        self.guard.observe_scene([('a','ok',[500,500])], since-.1, self.now)
+        self.assertEqual(self.guard.absence['a'], (since,count))
+        captured = since+.2
+        self.guard.observe_scene([('a','ok',[500,500])], captured, self.now)
+        self.assertEqual(self.guard.absence['a'], (captured,0))
+
+    def test_compact_header_and_two_buttons(self):
+        image = MagicMock()
+        canvas = image.Image.return_value
+        main.overlay(image,'fmt','',False,'',False,'API冷却 3s')
+        bars = [call.args for call in canvas.draw_rect.call_args_list]
+        self.assertEqual(bars[0][3],40)
+        self.assertEqual(len([b for b in bars if b[1]==main.BUTTON_TOP]),2)
+        self.assertFalse(any('识别宠物' in str(c) for c in canvas.draw_string.call_args_list))
+
+    def test_zone_draw_uses_expanded_camera_area(self):
+        with tempfile.TemporaryDirectory() as folder:
+            editor = main.ZoneEditor(Path(folder)/'policy.json')
+            editor.begin()
+            editor.touch(0,0,False)
+            editor.touch(5,45,True)
+            editor.touch(630,418,True)
+            editor.touch(630,418,False)
+            self.assertEqual(editor.rect,(5,45,630,418))
+
+    def test_no_api_request_while_disarmed(self):
+        hw = MagicMock()
+        hw.display.Display.return_value.width.return_value = 640
+        hw.display.Display.return_value.height.return_value = 480
+        hw.app.need_exit.side_effect = [False,False,True]
+        hw.touchscreen.TouchScreen.return_value.read.return_value = (0,0,False)
+        detector = MagicMock(error='')
+        detector.model.input_width.return_value = 640
+        detector.model.input_height.return_value = 480
+        detector.detect.return_value = [box(150)]
+        with patch.dict(sys.modules,maix=hw), patch.object(main,'_busy_marker',nullcontext), \
+                patch.object(main,'load_key',return_value='dummy'), \
+                patch.object(main,'LocalDetector',return_value=detector), \
+                patch.object(main,'identify') as api:
+            main.run()
+            api.assert_not_called()
 
     def test_guard_loop(self):
         hw = MagicMock()
@@ -352,12 +443,16 @@ class GuardTests(unittest.TestCase):
                 patch.object(main, 'ThreadPoolExecutor', return_value=pool), patch.object(main, 'identify') as api, \
                 patch.object(main, 'play_audio', return_value=True) as audio, \
                 patch.object(main, 'wav_pcm', return_value=b'pcm'), \
+                patch.object(main, 'ZoneEditor') as editor, \
                 patch.object(main, 'identity_config', return_value=(
                     ('prompt', {'cat-1':'cat','dog-1':'dog','dog-2':'dog'}), (0.25,.35,.75,.82),
                     {'dog-1':[Path('unauthorized_entry.wav'),Path('approved_exit.wav')]},
                     35, 1, dict(warning_margin=.03,entry_frames=1,exit_frames=3,
                                 retry_seconds=.5,identity_refresh_seconds=5,
                                 disappearance_seconds=3,disappearance_frames=8))):
+            editor.return_value.ready = True
+            editor.return_value.drawing = False
+            editor.return_value.bounds = [.25,.35,.75,.82]
             clock.monotonic.side_effect = [i * .4 for i in range(30)]
             clock.perf_counter.return_value = 0.0
             crop.return_value = b'full'
@@ -366,3 +461,185 @@ class GuardTests(unittest.TestCase):
             self.assertGreaterEqual(api.call_count, 2)  # Periodic refresh remains active.
             self.assertEqual([c.args[1].name for c in audio.call_args_list], ['unauthorized_entry.wav', 'approved_exit.wav'])
             self.assertEqual(screen.show.call_count, 28)
+
+    def test_zone_drag_save_cancel_and_invalid(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'policy.json'
+            path.write_text(json.dumps({'zone':[0,0,1,1], 'volume':35}))
+            editor = main.ZoneEditor(path)
+            self.assertFalse(editor.ready)
+            editor.begin()
+            editor.touch(100,200,False)
+            editor.touch(500,390,True)
+            editor.touch(100,180,True)  # Reverse drag.
+            editor.touch(100,180,False)
+            self.assertEqual(editor.rect, (100,180,500,390))
+            original = path.read_text()
+            with patch.object(main.os, 'replace', side_effect=OSError('read only')):
+                self.assertRaises(OSError, editor.save)
+            self.assertEqual(path.read_text(), original)
+            self.assertTrue(editor.drawing)
+            saved = editor.save()
+            self.assertTrue(editor.ready)
+            self.assertFalse(editor.drawing)
+            self.assertEqual(json.loads(path.read_text())['volume'], 35)
+            self.assertEqual(main.ZoneEditor(path).bounds, saved)
+
+            editor.begin()
+            editor.touch(100,200,False)
+            editor.touch(100,200,True)
+            editor.touch(105,205,False)
+            self.assertIsNone(editor.rect)
+            self.assertRaises(ValueError, editor.save)
+            editor.cancel()
+            self.assertEqual(editor.bounds, saved)
+            self.assertEqual(main.ZoneEditor(path).bounds, saved)
+
+    def test_drawn_zone_scales_to_model_frame(self):
+        zone, approach = main.zone_geometry([.25,.5,.75,.8], 320, 240, .2, {'warning_margin':0})
+        self.assertEqual(zone, (80,120,240,192))
+        self.assertEqual(approach, (16,72,304,240))
+
+    def test_zone_inside_large_pet_box_warns(self):
+        zone = (200,200,240,240)
+        large = dict(x=100,y=150,w=260,h=180,label='dog',score=.95)
+        self.assertTrue(main.touches_zone(large, zone))
+        self.assertTrue(main.touches_zone(dict(x=205,y=205,w=20,h=20), zone))
+        self.assertTrue(main.touches_zone(dict(x=160,y=210,w=41,h=20), zone))
+        self.assertFalse(main.touches_zone(dict(x=160,y=210,w=40,h=20), zone))
+        visible = self.guard.update([large], 1, zone)
+        self.guard.update([large], 1.1, zone)
+        self.guard.update([large], 1.2, zone)
+        pet = visible[0]
+        self.assertTrue(pet.inside)
+        for _ in range(2):
+            self.assertTrue(self.guard.accept(pet,pet.visit,1.2,1.2,'a',True))
+        self.assertEqual(self.guard.cue([pet],1.2), ('a','no'))
+
+    def test_rate_limit_backoff_survives_toggle(self):
+        self.guard.api_outcome('HTTP 429 retry_after=90', 10)
+        self.assertEqual(self.guard.scene_retry, 100)
+        self.guard.reset_session()
+        self.assertEqual(self.guard.scene_retry, 100)
+        self.guard.api_outcome('HTTP 429', 100)
+        self.assertEqual(self.guard.scene_retry, 160)
+        self.guard.api_outcome('', 160)
+        self.assertEqual(self.guard.scene_retry, 0)
+        self.assertEqual(main.retry_after_seconds('12'), 12)
+        self.assertIsNone(main.retry_after_seconds('invalid'))
+        self.assertIsNone(main.retry_after_seconds('nan'))
+
+    def test_rolling_budget_survives_tracks_and_sessions(self):
+        guard = main.Guard({}, min_request_interval_seconds=1, max_requests_per_minute=2)
+        self.assertTrue(guard.begin_request(0))
+        self.assertFalse(guard.begin_request(.5))
+        self.assertTrue(guard.begin_request(1))
+        guard.reset_session()
+        self.assertFalse(guard.begin_request(2))
+        self.assertEqual(guard.request_deadline(2), 60)
+        self.assertTrue(guard.begin_request(60))
+
+    def test_mutual_best_preserves_neighboring_tracks(self):
+        a,b = self.frames(box(100),box(155))
+        self.assertLess(main.overlap(a.box,b.box), .35)
+        for _ in range(10):
+            visible = self.frames(box(158), box(103), count=1)
+            self.assertEqual(visible,[b,a])
+
+    def test_http429_header_no_model_body_or_secret_logging(self):
+        response = MagicMock(status=429)
+        response.getheader.return_value = '95'
+        conn = MagicMock()
+        conn.getresponse.return_value.__enter__.return_value = response
+        with patch.object(main.http.client,'HTTPSConnection',return_value=conn), \
+                patch.object(main,'tls_context'), patch('builtins.print') as output:
+            results,status = main.identify(b'jpeg','dummy-private',('prompt',{}))
+        self.assertEqual(results,[])
+        self.assertEqual(status,'HTTP 429 retry_after=95.0')
+        response.read.assert_not_called()
+        self.assertNotIn('dummy-private',str(output.call_args_list))
+        conn.close.assert_called_once()
+
+    def test_session_generation_and_independent_shared_reply(self):
+        a,b = self.frames(box(100),box(350))
+        generation = self.guard.generation
+        self.guard.reset_session()
+        self.assertNotEqual(generation,self.guard.generation)
+        self.assertFalse(self.guard.accept(a,0,self.now,self.now,'a',True))
+
+    def test_drawn_small_zone_inside_pet_box(self):
+        zone, _ = main.zone_geometry([.4,.45,.5,.55],640,480,.2,{'warning_margin':.03})
+        self.assertTrue(main.touches_zone(dict(x=100,y=150,w=400,h=200),zone))
+
+    def test_undefined_zone_blocks_guard(self):
+        hw = MagicMock()
+        hw.display.Display.return_value.width.return_value = 640
+        hw.display.Display.return_value.height.return_value = 480
+        hw.app.need_exit.side_effect = [False, True]
+        hw.touchscreen.TouchScreen.return_value.read.return_value = (500,430,True)
+        detector = MagicMock(error='')
+        detector.model.input_width.return_value = 640
+        detector.model.input_height.return_value = 480
+        with patch.dict(sys.modules, maix=hw), patch.object(main, '_busy_marker', nullcontext), \
+                patch.object(main,'load_key',return_value='dummy'), \
+                patch.object(main,'LocalDetector',return_value=detector), \
+                patch.object(main,'ZoneEditor') as editor, patch.object(main,'identify') as api:
+            editor.return_value.ready = editor.return_value.drawing = False
+            main.run()
+            api.assert_not_called()
+            hw.audio.Player.assert_not_called()
+
+    def test_native_box_boundaries(self):
+        self.assertEqual(main.clipped_box(dict(x=-5,y=-8,w=30,h=20),640,480),
+                         dict(x=0,y=0,w=25,h=12))
+        self.assertIsNone(main.clipped_box(dict(x=650,y=0,w=50,h=20),640,480))
+        detector = main.LocalDetector.__new__(main.LocalDetector)
+        detector.labels = ['dog']
+        self.assertIsNone(detector._result(MagicMock(score=float('nan'),class_id=0,x=0,y=0,w=1,h=1)))
+        self.assertIsNone(detector._result(MagicMock(score=.9,class_id=0,x=0,y=0,w=-1,h=1)))
+
+    def test_faster_absence_still_requires_eight_frames(self):
+        self.guard.disappearance_seconds = 1.5
+        pet, = self.frames(box(180))
+        self.confirm(pet, 'a')
+        self.cue()
+        self.frames(count=14)
+        self.assertIsNone(self.cue())
+        self.frames(count=3)
+        self.assertEqual(self.cue(), ('a','good'))
+
+    def test_api_cooldown_does_not_block_visible_exit(self):
+        pet, = self.frames(box(21))
+        self.confirm(pet, 'a')
+        self.cue()
+        self.guard.scene_retry = self.now + 60
+        self.frames(box(10))
+        self.assertFalse(self.guard.candidates(self.visible,self.now))
+        self.assertEqual(self.cue(), ('a','good'))
+
+    def test_confirmation_button_green_only_for_valid_draft(self):
+        image = MagicMock()
+        image.Color.from_rgb.side_effect = lambda *rgb: rgb
+        for rect, expected in [(None,(70,70,70)), ((100,180,300,350),(15,126,103))]:
+            canvas = MagicMock()
+            image.Image.return_value = canvas
+            main.overlay(image,'format','drawing',False,'',False,'识别中', (False,True,rect))
+            buttons = [c for c in canvas.draw_rect.call_args_list if c.args[1] == main.BUTTON_TOP]
+            self.assertEqual(buttons[1].args[4],expected)
+            self.assertNotEqual(buttons[2].args[4],(15,126,103))
+
+    def test_fast_overlapping_motion_stress(self):
+        for i in range(3000):
+            x = 40 + (i*17)%420
+            boxes = [box(x),box(max(0,480-x))]
+            if i%11 == 0:
+                boxes = []
+            visible = self.guard.update(boxes,i*.04,(100,100,500,400))
+            self.assertLessEqual(len(self.guard.tracks),main.MAX_TRACKS)
+            self.assertEqual(len({id(p) for p in visible}),len(visible))
+            self.assertIsNone(self.guard.cue(visible,i*.04))
+
+    def test_noisy_frame_is_bounded(self):
+        visible = self.guard.update([box(i*100) for i in range(100)],0,(0,0,500,400))
+        self.assertLessEqual(len(visible),main.MAX_DETECTIONS)
+        self.assertLessEqual(len(self.guard.tracks),main.MAX_TRACKS)

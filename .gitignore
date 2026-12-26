@@ -4,3 +4,9 @@ dist/
 guard_session.json
 guard.log*
 fault.log*
+pet_images/*
+!pet_images/.gitkeep
+config/pets.local.json
+sounds/*.wav
+!sounds/unauthorized_entry.wav
+!sounds/approved_exit.wav

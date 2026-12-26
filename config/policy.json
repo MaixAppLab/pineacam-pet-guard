@@ -1,12 +1,15 @@
 {
   "zone": [0.25, 0.35, 0.75, 0.82],
+  "zone_defined": false,
   "approach_margin": 0.20,
   "volume": 35,
   "warning_margin": 0.03,
   "entry_frames": 1,
   "exit_frames": 3,
   "retry_seconds": 0.5,
+  "min_request_interval_seconds": 3.0,
+  "max_requests_per_minute": 12,
   "identity_refresh_seconds": 5.0,
-  "disappearance_seconds": 3.0,
+  "disappearance_seconds": 1.5,
   "disappearance_frames": 8
 }
