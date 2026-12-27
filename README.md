@@ -108,7 +108,8 @@ and securely. The project is in active development, so this is not an installer.
 
 ```bash
 ssh root@BOARD_IP 'umask 077; mkdir -p /tmp/pet_guard/config'
-scp main.py root@BOARD_IP:/tmp/pet_guard/
+scp main.py guard_stats.py root@BOARD_IP:/tmp/pet_guard/
+scp -r web root@BOARD_IP:/tmp/pet_guard/
 scp config/pets.json config/policy.json root@BOARD_IP:/tmp/pet_guard/config/
 scp -r prompts root@BOARD_IP:/tmp/pet_guard/
 ssh root@BOARD_IP 'mkdir -p /tmp/pet_guard/sounds'
@@ -124,7 +125,52 @@ cue files are generic speech, and can be replaced with user-recorded WAVs at
 
 ## Run
 
-**Pet settings (v0.10.0):** tap **⚙ 设置** at the right of the header to open
+### LAN statistics dashboard (v0.12.0)
+
+The overview shows all configured pets (including those with zero visits),
+photo cards and comparison bars for observed time and warnings. Every guard
+period appears newest first, with its times, status and identified-pet totals;
+no dropdown or timeline. Unidentified observations remain in the local journal
+but are excluded from dashboard pet metrics. Total guard time covers the whole
+session. The LAN service exposes only JPG/PNG avatars for configured pets from
+the executing project's `pet_images/`, up to 2 MiB per file. Missing or invalid
+photos fall back to initials. Photos are visible to trusted LAN viewers, not
+sent to MAP. Restart the app after adding or renaming photos.
+
+Run the app, leave Guard OFF, and open the URL printed after `[pet_guard] LAN page:`
+on a phone or laptop connected to the same trusted LAN. The address is in the
+startup console, not the pet settings page. Use plain HTTP and port 8080, for example `http://192.168.51.162:8080/`.
+Seeing **Guard statistics** verifies access. If the displayed address is a
+USB interface or `<board-IP>`, use the camera's Wi-Fi IP from Device Information.
+Guest Wi-Fi client isolation, a VPN or a firewall may block peer connections.
+If port 8080 is occupied, the console reports the error and guard can still run.
+If MaixVision transfers only main.py, first run these commands from the project
+directory on your computer. They install only the backend helper and page:
+
+```bash
+ssh root@BOARD_IP 'umask 077; mkdir -p /root/.local/share/pet_guard/dashboard/web'
+scp guard_stats.py root@BOARD_IP:/root/.local/share/pet_guard/dashboard/
+scp web/index.html root@BOARD_IP:/root/.local/share/pet_guard/dashboard/web/
+```
+
+For complete projects the helper and web/index.html beside main.py take priority.
+Restart after updating. No extra Python packages, database, hosted JS or chart
+libraries. The dashboard polls every five seconds and stops serving at app exit.
+History remains in `/root/.local/share/pet_guard/statistics/events.jsonl`.
+Wall-clock times come from the camera; durations use monotonic time. Each guard
+period includes observed zone visits (including allowed/unknown pets), identity
+updates, completed warning/praise cues and the stop reason. Track loss ends an
+observed visit, not a proven physical exit. Fragmentation can split one visit.
+Active sessions show elapsed time; a missing stop after power loss means unknown
+end and duration. Unfinished visits may lack a final duration in the journal.
+The summary omits unavailable durations rather than counting downtime.
+
+Reset requires confirmation and guard OFF. It deletes only statistics, not WAVs,
+permissions, keys, logs or zone settings. There is **no PIN or authentication**:
+any client on the trusted LAN can read history and reset it while disarmed. Do
+not port-forward. Statistics contain pet names and times, not images or keys.
+
+**Pet settings:** tap **设置** at the right of the header to open
 the full-screen pet cards. Opening settings disarms monitoring and discards any
 unsaved zone draft. Use 上一只 / 下一只 to browse, then select 允许 or 不允许
 from the dropdown. Changes are written immediately to the camera's persistent
@@ -138,7 +184,7 @@ fails, the previous permission stays in effect.
 For avatars, put a small square JPEG or PNG in `pet_images/` next to the
 running `main.py`, named after the pet (for example `dog-1.jpg`), or set an
 optional `"avatar": "custom.png"` in its profile. A missing/unreadable image
-uses a drawn paw icon. Avatar files are private, display-only, Git-ignored and
+uses a drawn paw icon. Avatar files are display-only, Git-ignored and
 excluded from app packaging. Sync them separately to the board for testing.
 Back (返回) returns to the preview; settings never automatically arms guard.
 
@@ -150,12 +196,13 @@ The drawable view spans y=40 through y=420 on the 640x480 screen.
 
 ### Draw a zone
 
-1. Tap 绘制区域. The left button turns amber and a cyan frame/instruction marks
+1. Tap 绘制区域. The left button turns apricot and a mint frame/instruction marks
    drawing mode. Guard and identification controls switch to editor controls.
 2. Press and drag from one corner to the opposite corner within the camera
-   area between the status header and buttons. The cyan rectangle follows your
+   area between the status header and buttons. The mint rectangle follows your
    finger. Either drag direction works. Release to preview it.
-3. Tap 确认区域 to save, 重新绘制 to clear the draft, or 取消绘制 to keep the previous
+3. The green 确认区域 button appears only after a valid rectangle is released.
+   Tap it to save, 重新绘制 to clear the draft, or 取消绘制 to keep the previous
    saved zone. Rectangles smaller than 32 pixels on either side are rejected.
 4. The left button becomes 重置区域 and guard can now be started. Resetting lets
    you draw again. Stop guard and wait for identification/audio to finish first.
@@ -164,7 +211,7 @@ Confirmation atomically updates only `zone` and `zone_defined` in
 `config/policy.json`. Keep that file writable on the board. Saved zones survive
 restart; bundled `zone_defined: false` requires setup. Failed writes leave the
 draft open for retry. The yellow live boundary includes warning_margin, so it
-can be slightly larger than your cyan drawing. The drawing area excludes UI
+can be slightly larger than your mint drawing. The drawing area excludes UI
 bars; reposition the camera if the desired zone is hidden behind them.
 
 The application code and all editable settings/assets currently remain in this
@@ -193,8 +240,14 @@ An already-playing entry cue completes before an exit cue is played.
 `API冷却` means the local request interval or rolling per-minute budget is active;
 `API重试` means a server/network-error backoff. Neither blocks local zone or audio
 decisions. They can delay re-identification if the original track has been lost.
-Confirmation in the drawing UI is green for a valid draft and gray otherwise;
-cancel stays dark and redraw amber.
+The device shares the dashboard's forest, mint, apricot and warm paper palette.
+Green indicates an available primary action; muted controls include a reason
+when setup or processing blocks them. Apricot highlights editing, API waits,
+audio playback and permission saves. Stop Guard remains available while working.
+Zone confirmation turns green only after a valid draft is released. Settings
+shows a round portrait and separate permission and description cards. The
+text-only dropdown uses 允许 / 不允许 and highlights the current choice in green.
+Navigation is disabled at each end of the pet list.
 
 Version 0.8.0 removes the manual identification feature. Automatic monitoring
 continues under the same API budget. A delayed VLM sighting now resets absence

@@ -92,11 +92,23 @@ class SettingsTests(unittest.TestCase):
         self.page.avatar(canvas,img,'fmt'); canvas.draw_circle.assert_called()
         d = self.root/'pet_images'; d.mkdir(); (d/'A.jpg').touch()
         self.page.avatar(canvas,img,'fmt'); canvas.draw_image.assert_called_once()
+        masks = [call.args for call in canvas.draw_rect.call_args_list]
+        self.assertTrue(any(x == 24 and y == 72 and w > 0 and h == 1 for x,y,w,h,*_ in masks))
+        self.assertFalse(any(y == 144 and h == 1 for x,y,w,h,*_ in masks))
         img.load.side_effect = RuntimeError('bad image'); canvas.reset_mock()
         self.page.avatar(canvas,img,'fmt'); canvas.draw_circle.assert_called()
         self.page.pet.update(enter_wav='hidden.wav',exit_wav='hidden.wav')
         rendered = self.page.render(img,'fmt')
         self.assertNotIn('hidden.wav',str(rendered.draw_string.call_args_list))
+
+    def test_permission_labels_and_description(self):
+        image = MagicMock()
+        self.page.menu = True
+        with patch.object(main.DeviceTheme,'button',autospec=True) as buttons:
+            canvas = self.page.render(image,'fmt')
+        labels = [c.args[-2:] for c in buttons.call_args_list if c.args[2]==390]
+        self.assertEqual(labels,[('允许','working'),('允许','primary'),('不允许','secondary')])
+        self.assertIn('描述：White coat',[c.args[2] for c in canvas.draw_string.call_args_list])
 
 
 class NativeAdapterTests(unittest.TestCase):
@@ -278,6 +290,37 @@ class GuardTests(unittest.TestCase):
         self.assertIsNone(self.cue())
         self.frames(count=31)
         self.assertEqual(self.cue(), ('a', 'good'))
+
+    def test_empty_polls_between_frames_praise_then_rearm(self):
+        self.guard.disappearance_seconds = 1.5
+        dog, = self.frames(box(180))
+        self.confirm(dog,'a')
+        self.assertEqual(self.cue(), ('a','no'))
+        for i in range(50):
+            self.now += 1/30
+            self.visible = self.guard.update([], self.now, (100,100,500,400))
+            self.guard.camera_poll(self.now+.005)
+            self.guard.camera_poll(self.now+.015)
+            if i < 45:
+                self.assertIsNone(self.cue())
+        self.assertEqual(self.cue(), ('a','good'))
+        self.assertIsNone(self.cue())
+        cat, = self.frames(box(350)); self.confirm(cat,'cat')
+        self.assertIsNone(self.cue())
+        dog, cat = self.frames(box(180),box(350)); self.confirm(dog,'a')
+        self.assertEqual(self.cue(), ('a','no'))
+
+    def test_unassigned_weak_noise_vs_real_ambiguity(self):
+        dog, = self.frames(box(180)); self.confirm(dog,'a'); self.cue()
+        self.guard.tracker.update = lambda boxes: []
+        weak = dict(box(12),score=.15)
+        self.frames(weak,count=8)
+        self.assertEqual(self.guard.absence['a'][1],8)
+        self.assertIsNone(self.guard.zone_clear_since)
+        self.frames(box(180),count=1)
+        self.assertFalse(self.guard.absence)
+        self.frames(weak,count=31)
+        self.assertEqual(self.cue(), ('a','good'))
 
     def test_unlimited_attempts_refresh_and_error_backoff(self):
         pet, = self.frames(box(180))
@@ -496,10 +539,11 @@ class GuardTests(unittest.TestCase):
     def test_compact_header_and_two_buttons(self):
         image = MagicMock()
         canvas = image.Image.return_value
-        main.overlay(image,'fmt','',False,'',False,'API冷却 3s')
+        with patch.object(main.DeviceTheme,'button',autospec=True) as buttons:
+            main.overlay(image,'fmt','',False,'',False,'API冷却 3s')
         bars = [call.args for call in canvas.draw_rect.call_args_list]
         self.assertEqual(bars[0][3],40)
-        self.assertEqual(len([b for b in bars if b[1]==main.BUTTON_TOP]),2)
+        self.assertEqual(len([b for b in buttons.call_args_list if b.args[3]==main.BUTTON_TOP]),2)
         self.assertFalse(any('识别宠物' in str(c) for c in canvas.draw_string.call_args_list))
 
     def test_zone_draw_uses_expanded_camera_area(self):
@@ -751,13 +795,37 @@ class GuardTests(unittest.TestCase):
     def test_confirmation_button_green_only_for_valid_draft(self):
         image = MagicMock()
         image.Color.from_rgb.side_effect = lambda *rgb: rgb
-        for rect, expected in [(None,(70,70,70)), ((100,180,300,350),(15,126,103))]:
+        for rect in (None, (100,180,300,350)):
             canvas = MagicMock()
             image.Image.return_value = canvas
-            main.overlay(image,'format','drawing',False,'',False,'识别中', (False,True,rect))
-            buttons = [c for c in canvas.draw_rect.call_args_list if c.args[1] == main.BUTTON_TOP]
-            self.assertEqual(buttons[1].args[4],expected)
-            self.assertNotEqual(buttons[2].args[4],(15,126,103))
+            with patch.object(main.DeviceTheme,'button',autospec=True) as painted:
+                main.overlay(image,'format','drawing',False,'',False,'识别中', (False,True,rect))
+            buttons = [c for c in painted.call_args_list if c.args[3] == main.BUTTON_TOP]
+            self.assertEqual([b.args[-2] for b in buttons],
+                             ['重新绘制','确认区域','取消绘制'] if rect else ['重新绘制','取消绘制'])
+            if rect:
+                self.assertEqual(buttons[1].args[-1],'primary')
+            self.assertEqual(buttons[-1].args[-1],'secondary')
+
+    def test_header_status_is_not_a_control(self):
+        img = MagicMock()
+        with patch.object(main.DeviceTheme,'button',autospec=True) as buttons, \
+                patch.object(main.DeviceTheme,'panel',autospec=True) as panels:
+            main.overlay(img,'fmt','',False,'',False,'API 待机')
+            panels.assert_not_called()  # No separate badge behind the status.
+            self.assertEqual(buttons.call_args_list[0].args[-2],'设置')
+            labels = [call.args[2] for call in img.Image.return_value.draw_string.call_args_list]
+            self.assertIn('API 待机', labels)
+            self.assertNotIn('PG', labels)
+
+    def test_button_state_controls_touch_actions(self):
+        controls = main.device_controls
+        self.assertEqual(controls(False,False,False,False,False,True)[1][1:],('disabled',None))
+        self.assertEqual(controls(True,False,False,False,False,False)[1][1:],('disabled',None))
+        self.assertEqual(controls(True,False,False,False,False,True)[1][1:],('primary','toggle'))
+        self.assertEqual(controls(True,False,False,True,True,True)[1][1:],('stop','toggle'))
+        self.assertEqual(controls(True,False,False,True,True,True)[0][1:],('disabled',None))
+        self.assertEqual(controls(True,True,False,False,False,True)[1][2],None)
 
     def test_fast_overlapping_motion_stress(self):
         for i in range(3000):

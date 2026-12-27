@@ -8,6 +8,9 @@ that local detection is unavailable.
 import base64
 import faulthandler
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+from socketserver import TCPServer
 import json
 import logging
 import signal
@@ -16,7 +19,7 @@ import os
 import ssl
 import threading
 import tempfile
-from math import isfinite
+from math import isfinite, isqrt
 from email.utils import parsedate_to_datetime
 from collections import deque
 from functools import lru_cache
@@ -25,6 +28,24 @@ import wave
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+
+def new_statistics():
+    # Resolve against the executing file (not the IDE's working directory),
+    # after startup diagnostics are available.
+    import importlib.util
+    helper = Path(__file__).resolve().with_name('guard_stats.py')
+    if not helper.is_file():
+        helper = DATA / 'dashboard/guard_stats.py'
+    if not helper.is_file():
+        message = f'Missing statistics helper: sync guard_stats.py to {helper}'
+        print(f'[pet_guard] {message}', flush=True)
+        LOG.error(message)
+        raise FileNotFoundError(message)
+    spec = importlib.util.spec_from_file_location('guard_stats', helper)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.Statistics(DATA/'statistics/events.jsonl')
 
 
 def load_key():
@@ -108,6 +129,149 @@ def error_location(error):
 def timing(message):
     LOG.info('Timing %s', message)
     print('[pet_guard] Timing', message, flush=True)
+
+
+def dashboard_profiles(root):
+    """Allowlist only configured pet images. Never accept filenames from HTTP."""
+    folder = (root / 'pet_images').resolve()
+    profiles, avatars = {}, {}
+    try:
+        pets = json.loads(profile_path(root).read_text(encoding='utf-8'))['pets']
+        for p in pets:
+            name = p['name']
+            if not isinstance(name, str) or not name.strip() or name.casefold() == 'unknown':
+                continue
+            profile = profiles[name] = {'species':p.get('species',''), 'avatar':None}
+            files = [p['avatar']] if p.get('avatar') else [name+ext for ext in ('.jpg','.png','.jpeg')]
+            for file in files:
+                if not isinstance(file,str) or Path(file).name != file:
+                    continue
+                path = folder / file
+                mime = {'.jpg':'image/jpeg','.jpeg':'image/jpeg','.png':'image/png'}.get(path.suffix.lower())
+                if mime and not path.is_symlink() and path.is_file():
+                    route = '/avatars/' + str(len(avatars))
+                    avatars[route] = (path, mime)
+                    profile['avatar'] = route
+                    break
+    except (OSError, ValueError, KeyError, TypeError):
+        LOG.warning('Could not load dashboard profiles')
+    return profiles, avatars
+
+
+class LanPageHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        route = self.path.split('?',1)[0]
+        if route == '/':
+            body, mime = self.server.page, 'text/html; charset=utf-8'
+        elif route == '/api/stats':
+            try:
+                report = self.server.stats.report()
+                report['profiles'] = self.server.profiles
+                for group in [report, *report['sessions']]:
+                    group['pets'].pop('unknown', None)
+                    group.pop('events', None)
+                body = json.dumps(report,ensure_ascii=False).encode()
+            except OSError:
+                self.send_error(503); return
+            mime = 'application/json; charset=utf-8'
+        elif route in self.server.avatars:
+            path, mime = self.server.avatars[route]
+            try:
+                if path.is_symlink() or path.resolve().parent != self.server.image_folder:
+                    raise ValueError()
+                with path.open('rb') as photo:
+                    body = photo.read(2*1024*1024 + 1)
+                signature = b'\x89PNG\r\n\x1a\n' if mime == 'image/png' else b'\xff\xd8\xff'
+                if len(body) > 2*1024*1024 or not body.startswith(signature):
+                    raise ValueError()
+            except (OSError, ValueError):
+                self.send_error(404); return
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'private, max-age=300' if mime.startswith('image/') else 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        if self.path != '/api/reset':
+            self.send_error(404); return
+        # No PIN. Require browser same-origin JSON, not a cross-site form.
+        if (self.headers.get('Origin') != 'http://' + self.headers.get('Host','')
+                or self.headers.get_content_type() != 'application/json'):
+            self.send_error(403); return
+        try:
+            size = int(self.headers.get('Content-Length','0'))
+            if not 0 < size <= 128:
+                raise ValueError()
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict) or payload.get('confirm') is not True:
+                raise ValueError()
+        except (TypeError, ValueError):
+            self.send_error(400); return
+        try:
+            if not self.server.stats.reset():
+                self.send_error(409, 'Stop guard mode before resetting'); return
+        except OSError:
+            self.send_error(503); return
+        self.send_response(204); self.end_headers()
+
+    def log_message(self, format, *args):
+        pass  # No per-request console traffic in the camera loop.
+
+
+class LanPageServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # No reverse DNS lookup on startup (important on offline hotspots).
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+    def get_request(self):
+        client, address = super().get_request()
+        client.settimeout(5)
+        return client, address
+
+
+@contextmanager
+def lan_page(host='0.0.0.0', port=8080, stats=None, profile_root=None):
+    try:
+        path = Path(__file__).resolve().parent/'web/index.html'
+        page = (path if path.is_file() else DATA/'dashboard/web/index.html').read_bytes()
+        server = LanPageServer((host, port), LanPageHandler)
+    except OSError as error:
+        print(f'[pet_guard] LAN page unavailable on port {port}: {error}', flush=True)
+        yield 'LAN: unavailable'
+        return
+    with server:
+        server.page = page
+        root = profile_root or Path(__file__).resolve().parent
+        server.image_folder = (root / 'pet_images').resolve()
+        server.profiles, server.avatars = dashboard_profiles(root)
+        server.stats = stats if stats is not None else new_statistics()
+        address = host
+        if host == '0.0.0.0':
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                    probe.connect(('192.0.2.1', 9))  # Select local route; no data sent.
+                    address = probe.getsockname()[0]
+            except OSError:
+                address = '<board-IP>'
+        url = f'http://{address}:{server.server_port}/'
+        worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .1}, daemon=True)
+        worker.start()
+        try:
+            print(f'[pet_guard] LAN page: {url}', flush=True)
+            yield url
+        finally:
+            server.shutdown()
+            worker.join()
 LOG = logging.getLogger('pet_guard')
 LOG.addHandler(logging.NullHandler())
 LOG.propagate = False
@@ -131,6 +295,7 @@ def exit_signal(error):
 
 def start():
     """Keep diagnostics on the board even if the IDE console disappears."""
+    print(f'[pet_guard] Starting v0.13.1 from {__file__}', flush=True)
     with ExitStack() as cleanup:
         try:
             DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -149,7 +314,7 @@ def start():
                 cleanup.callback(faulthandler.disable)
         except (OSError, RuntimeError):
             print('[pet_guard] Board diagnostics partially unavailable', flush=True)
-        LOG.info('Starting v0.10.4 health=%s', process_health())
+        LOG.info('Starting v0.13.1 health=%s', process_health())
         try:
             run()
         except BaseException as error:
@@ -514,6 +679,50 @@ def zone_geometry(bounds, width, height, margin, policy):
     return zone, approach
 
 
+class DeviceTheme:
+    """Small native drawing vocabulary shared by the editor, preview and cards."""
+    def __init__(self, image):
+        rgb = image.Color.from_rgb
+        self.paper = rgb(245,245,238); self.card = rgb(255,254,250)
+        self.forest = rgb(25,62,54); self.ink = rgb(23,60,52); self.sub = rgb(83,108,97)
+        self.leaf = rgb(155,217,183); self.warm = rgb(243,186,145); self.line = rgb(217,223,212)
+        self.muted = rgb(224,227,217); self.dim = rgb(92,99,90); self.green = rgb(38,105,76)
+
+    def panel(self, c, x,y,w,h,color,r=8):
+        c.draw_rect(x+r,y,w-2*r,h,color,-1)
+        c.draw_rect(x,y+r,w,h-2*r,color,-1)
+        for cx in (x+r,x+w-r-1):
+            for cy in (y+r,y+h-r-1):
+                c.draw_circle(cx,cy,r,color,-1)
+
+    def text(self,c,x,y,value,color=None,wrap=False):
+        c.draw_string(x,y,str(value),self.ink if color is None else color,font='pet',wrap=wrap)
+
+    def button(self,c,x,y,w,h,label,style):
+        bg,fg = {'primary':(self.green,self.card),'secondary':(self.leaf,self.forest),
+                 'disabled':(self.muted,self.dim),'working':(self.warm,self.ink),
+                 'stop':(self.forest,self.leaf)}[style]
+        self.panel(c,x,y,w,h,bg)
+        width = sum(12 if ord(ch)<128 else 22 for ch in label)
+        self.text(c,x+max(6,(w-width)//2),y+(h-24)//2,label,fg)
+
+
+def device_controls(ready, drawing, can_confirm, armed, busy, available):
+    if drawing:
+        return [('重新绘制','working','redraw'),
+                ('确认区域','primary','confirm') if can_confirm else ('','hidden',None),
+                ('取消绘制','secondary','cancel')]
+    edit = ('停止看守后绘制' if armed else '处理中…','disabled',None) if armed or busy else (
+        '重置区域' if ready else '绘制区域','secondary','draw')
+    if armed:
+        guard = ('停止看守','stop','toggle')
+    elif ready and available and not busy:
+        guard = ('开始看守','primary','toggle')
+    else:
+        guard = ('请先绘制' if not ready else ('请检查配置' if not available else '请稍候…'),'disabled',None)
+    return [edit,guard]
+
+
 class PetSettings:
     """One paged, opaque pet card; edits only the active profile's allowed boolean."""
     def __init__(self, root):
@@ -587,11 +796,12 @@ class PetSettings:
         if 390 <= x < 620 and 234 <= y < 283:
             self.menu = True
         elif y >= 422:
-            if x < 170:
-                self.index = max(0, self.index - 1)
-            elif x >= 470:
-                self.index = min(len(self.pets)-1, self.index + 1)
-            self.notice = ''
+            if x < 170 and self.index > 0:
+                self.index -= 1
+                self.notice = ''
+            elif x >= 470 and self.index+1 < len(self.pets):
+                self.index += 1
+                self.notice = ''
 
     def avatar(self, canvas, image, fmt):
         name = self.pet['name']
@@ -606,40 +816,53 @@ class PetSettings:
             try:
                 thumb = image.load(str(path)).resize(144,144,image.Fit.FIT_COVER).to_format(fmt)
                 canvas.draw_image(24,72,thumb)
+                # Mask the square's corners with the card colour. Use pixel
+                # centres and integer spans; never modify the source photo.
+                background = image.Color.from_rgb(255,254,250)
+                for row in range(144):
+                    span = isqrt(144**2 - (2*row + 1 - 144)**2)
+                    inset = (144-span)//2
+                    if inset:
+                        canvas.draw_rect(24,72+row,inset,1,background,-1)
+                        canvas.draw_rect(168-inset,72+row,inset,1,background,-1)
                 return
             except (OSError, RuntimeError, AttributeError, ValueError):
                 continue
         # Draw a default paw avatar locally; no bundled or network image needed.
-        mint = image.Color.from_rgb(166,247,215)
-        canvas.draw_rect(24,72,144,144,image.Color.from_rgb(15,88,76),-1)
+        mint = image.Color.from_rgb(54,100,78)
+        canvas.draw_circle(96,144,71,image.Color.from_rgb(220,233,217),-1)
         for x,y,r in [(96,159,29),(56,131,10),(80,112,11),(109,112,11),(133,131,10)]:
             canvas.draw_circle(x,y,r,mint,-1)
 
-    def render(self, image, fmt):
-        c = image.Image(WIDTH,HEIGHT,fmt,bg=image.Color.from_rgb(12,36,34))
-        accent = image.Color.from_rgb(18,104,89)
-        def text(x,y,value,wrap=False):
-            c.draw_string(x,y,str(value),image.COLOR_WHITE,font='pet',wrap=wrap)
-        def button(x,y,w,h,label):
-            c.draw_rect(x,y,w,h,accent,-1); text(x+12,y+10,label)
-        text(24,15,'宠物设置'); button(520,4,112,48,'返回')
+    def render(self, image, fmt, saving=False):
+        t = DeviceTheme(image)
+        c = image.Image(WIDTH,HEIGHT,fmt,bg=t.paper)
+        t.button(c,520,4,112,48,'‹ 返回','secondary')
+        t.panel(c,12,60,616,168,t.card,12)
         self.avatar(c,image,fmt)
         p = self.pet
-        text(192,72,p['name']); text(192,112,'种类: '+str(p.get('species','')))
-        text(192,150,'体型: '+str(p.get('size','')))
-        text(192,185,'颜色: '+', '.join(map(str,p.get('colors',[]))),True)
-        text(24,244,'允许进入守护区域'); button(390,234,230,49,('允许' if p['allowed'] else '不允许')+'  ▼')
-        text(24,297,'描述: '+str(p.get('description','')),True)
-        c.draw_rect(0,384,WIDTH,96,image.Color.from_rgb(12,36,34),-1)
-        text(24,387,self.notice); button(8,422,160,52,'上一只'); button(472,422,160,52,'下一只')
-        text(280,437,f'{self.index+1} / {len(self.pets)}')
-        if self.menu:
-            button(390,285,230,48,'允许'); button(390,333,230,48,'不允许')
+        t.text(c,190,75,p['name']); t.text(c,190,116,f"种类  {p.get('species','')}    体型  {p.get('size','')}",t.sub)
+        t.text(c,190,158,'颜色  '+', '.join(map(str,p.get('colors',[]))),t.sub,True)
+        t.panel(c,12,232,616,55,t.card,12); t.text(c,24,247,'守护区域权限')
+        permission = '允许' if p['allowed'] else '不允许'
+        t.button(c,390,234,230,49,'保存中…' if saving else permission,
+                 'working' if self.menu or saving else 'secondary')
+        t.panel(c,12,302,616,78,t.card,12)
+        t.text(c,24,312,'描述：'+str(p.get('description','')),t.sub,True)
+        c.draw_rect(0,383,WIDTH,97,t.paper,-1); t.text(c,24,390,self.notice,t.sub)
+        t.button(c,8,422,160,52,'‹ 上一只','disabled' if self.index == 0 else 'secondary')
+        t.button(c,472,422,160,52,'下一只 ›','disabled' if self.index+1 == len(self.pets) else 'secondary')
+        t.text(c,286,438,f'{self.index+1} / {len(self.pets)}',t.sub)
+        if self.menu and not saving:
+            for i,value in enumerate((True,False)):
+                chosen = p['allowed'] is value
+                t.button(c,390,285+48*i,230,48,'允许' if value else '不允许',
+                         'primary' if chosen else 'secondary')
         return c
 
 
 def overlay(image, fmt, message, playing, detector_status, armed, api_status='API 就绪',
-            editor_state=(False, False, None)):
+            editor_state=(False, False, None), available=True, working=False, dragging=False):
     """Create the transparent status layer shown above the camera preview."""
     canvas = image.Image(
         WIDTH,
@@ -647,37 +870,23 @@ def overlay(image, fmt, message, playing, detector_status, armed, api_status='AP
         fmt,
         bg=image.Color.from_rgba(0, 0, 0, 0),
     )
-    dark = image.Color.from_rgba(9, 37, 34, 0.88)
-    green = image.Color.from_rgb(15, 126, 103)
-    mint = image.Color.from_rgb(166, 247, 215)
-
-    canvas.draw_rect(0, 0, WIDTH, HEADER_HEIGHT, dark, -1)
-    title = '绘制中 · 拖动后确认' if editor_state[1] else ('看守中' if armed else '待机')
-    canvas.draw_string(8, 8, title, mint, font='pet', wrap=False)
-    canvas.draw_string(300, 8, api_status, mint, font='pet', wrap=False)
-    canvas.draw_rect(544,1,94,38,green,-1)
-    canvas.draw_string(552,8,'⚙ 设置',image.COLOR_WHITE,font='pet',wrap=False)
+    t = DeviceTheme(image)
+    canvas.draw_rect(0, 0, WIDTH, HEADER_HEIGHT, t.forest, -1)
     ready, drawing, rect = editor_state
-    labels = ('重置区域' if ready else '绘制区域',
-              '停止看守' if armed else ('开始看守' if ready else '请先绘制'))
+    title = ('绘制中 · 松手预览' if dragging else '绘制中 · 拖动选区') if drawing else ('看守中' if armed else '待机')
+    t.text(canvas,12,8,title,t.card)
+    badge = ('保存失败' if drawing and '保存失败' in message else '检查声音文件' if 'WAV files' in message else
+             '正在播放' if playing else api_status)
+    attention = working or playing or any(word in badge for word in ('重试','冷却','失败','检查'))
+    t.text(canvas,310,8,badge,t.warm if attention else t.leaf)
+    t.button(canvas,544,2,92,36,'设置','disabled' if dragging else 'secondary')
+    controls = device_controls(ready,drawing,bool(rect) and not dragging,armed,working or playing,available)
+    width = WIDTH//len(controls)
+    for i,(label,style,_) in enumerate(controls):
+        if style != 'hidden':
+            t.button(canvas,4+i*width,BUTTON_TOP,width-8,48,label,style)
     if drawing:
-        labels = ('重新绘制', '确认区域' if rect else '拖动绘制', '取消绘制')
-    for i, label in enumerate(labels):
-        fill = green if i == 1 else dark
-        if i == 1 and not ready and not drawing:
-            fill = image.Color.from_rgb(70,70,70)
-        if drawing and i == 0:
-            fill = image.Color.from_rgb(172,87,8)
-        if drawing and i == 1:
-            fill = green if rect else image.Color.from_rgb(70,70,70)
-        if drawing and i == 2:
-            fill = dark
-        count = len(labels)
-        width = WIDTH // count
-        canvas.draw_rect(4 + i * width, BUTTON_TOP, width-8, 48, fill, -1)
-        canvas.draw_string(i*width+width//2-len(label)*11, BUTTON_TOP+12, label, mint, font='pet', wrap=False)
-    if drawing:
-        cyan = image.Color.from_rgb(30,235,255)
+        cyan = t.leaf
         canvas.draw_rect(2,HEADER_HEIGHT,WIDTH-4,DRAW_BOTTOM-HEADER_HEIGHT,cyan,2)
         if rect:
             l,t,r,b = rect
@@ -944,15 +1153,20 @@ class Guard:
         print('[pet_guard] Tracking: native maix.tracker.ByteTracker', flush=True)
         LOG.info('Native maix.tracker.ByteTracker initialized')
 
-    def update(self, boxes, now, zone):
+    def camera_poll(self, now):
+        # A nonblocking read can be empty between two healthy camera frames.
+        # It supplies no evidence either way. Break continuity only on a gap.
         if self.last_processed is not None and now-self.last_processed > .5:
             self.absence.clear()  # No elapsed-camera-stall credit.
             self.zone_clear_since = None
             self.zone_clear_frames = 0
+
+    def update(self, boxes, now, zone):
+        self.camera_poll(now)
         self.last_processed = now
         # This is a scene-level exit observation, not an identity transfer.
         # Require a nonempty scene; empty scenes retain the longer absence rule.
-        if boxes and not any(touches_zone(box, zone, 8) for box in boxes):
+        if any(b['score'] >= MIN_SCORE for b in boxes) and not any(touches_zone(box, zone, 8) for box in boxes):
             if self.zone_clear_since is None:
                 self.zone_clear_since = now
             self.zone_clear_frames += 1
@@ -1021,7 +1235,11 @@ class Guard:
                 p.first_inside = None
         self.tracks = (visible + missing)[:MAX_TRACKS]
         self.last_visible = visible
-        self.unresolved = len(boxes) != len(visible) or any(p.name == 'unknown' for p in visible)
+        # Weak, unassigned proposals are not observations. A strong box hidden
+        # by ambiguity or a weak rescue of an established ID still blocks absence.
+        observed = {id(p.box) for p in visible}
+        self.unresolved = (any(id(b) not in observed and (b['score'] >= MIN_SCORE or i in credible)
+                               for i,b in enumerate(boxes)) or any(p.name == 'unknown' for p in visible))
         for name in self.awaiting_exit:
             if self.unresolved or any(p.name == name for p in visible):
                 self.absence.pop(name, None)
@@ -1232,7 +1450,7 @@ def draw_detections(frame, tracks, image, zone):
     for pet in tracks:
         item = pet.box
         x, y, w, h = item["x"], item["y"], item["w"], item["h"]
-        color = image.Color.from_rgb(60, 220, 120) if item["label"] == "cat" else image.Color.from_rgb(255, 90, 70)
+        color = image.Color.from_rgb(155, 217, 183) if item['label'] == 'cat' else image.Color.from_rgb(243, 186, 145)
         frame.draw_rect(x, y, w, h, color, 3)
         # Boxes at the edge may be narrower than the center marker.
         mw, mh = min(6,w), min(5,h)
@@ -1270,6 +1488,8 @@ def run():
     from maix import app, audio, camera, display, image, touchscreen
 
     with _busy_marker(), ExitStack() as resources:
+        stats = new_statistics()
+        resources.enter_context(lan_page(stats=stats))
         started = time.monotonic()
         image.load_font("pet", "/maixapp/share/font/sans.ttf", 22)
 
@@ -1372,6 +1592,9 @@ def run():
                     last_health, frames_since_health = now, 0
                 if playback and playback.done():
                     success = not playback.exception() and playback.result() is True
+                    if success and guard.audio_inflight:
+                        _, name, kind = guard.audio_inflight
+                        stats.cue(name, kind)
                     guard.audio_finished(success, now)
                     if not success:
                         message = 'Speaker error: check WAV files'
@@ -1384,6 +1607,8 @@ def run():
                 tapped = touch_start and y >= BUTTON_TOP
                 pressed = down
                 if settings_page is not None:
+                    if touch_start and settings_page.menu and 390 <= x < 620 and 285 <= y < 381:
+                        hardware.call('settings display', lambda: layer.show(settings_page.render(image,layer.format(),saving=True)))
                     if touch_start and settings_page.tap(x,y,sounds) == 'back':
                         settings_page = None
                         previous, next_overlay = None, 0
@@ -1397,6 +1622,7 @@ def run():
                         time.sleep(.02)
                         continue
                 elif touch_start and x >= 544 and y < HEADER_HEIGHT and not editor.anchor:
+                    stats.stop('settings opened')
                     armed = False
                     stop.set()
                     stop = threading.Event()
@@ -1409,15 +1635,21 @@ def run():
                         print('[pet_guard] Cannot open pet settings; check config directory', flush=True)
                     previous, next_overlay = None, 0
                     continue
+                action = None
+                if tapped:
+                    controls = device_controls(editor.ready, editor.drawing, bool(editor.rect) and not editor.anchor,
+                                               armed, request is not None or playback is not None,
+                                               bool(config and key and detector.model is not None))
+                    action = controls[min(len(controls)-1,x//(WIDTH//len(controls)))][2]
                 if editor.drawing:
                     editor.touch(x,y,down)
                     if tapped:
-                        if x < 213:
+                        if action == 'redraw':
                             editor.begin()
-                        elif x >= 426:
+                        elif action == 'cancel':
                             editor.cancel()
                             message = '已取消绘制'
-                        elif editor.rect and not editor.anchor:
+                        elif action == 'confirm':
                             try:
                                 bounds = editor.save()
                                 zone, guard.approach = zone_geometry(bounds, camera_width, camera_height, margin, policy)
@@ -1428,15 +1660,10 @@ def run():
                         next_overlay = 0
                     tapped = False
                 if tapped:
-                    if x < WIDTH//2:
-                        if armed or request or playback:
-                            message = '请先停止看守并等待识别/播放结束'
-                        else:
-                            editor.begin()
-                            message = '拖动矩形后点击确认 · 小区域请重画'
-                    elif not config or not key or detector.model is None:
-                        message = 'Check pets.json, policy.json, prompt/key'
-                    elif x >= WIDTH//2:
+                    if action == 'draw':
+                        editor.begin()
+                        message = '拖动矩形后点击确认 · 小区域请重画'
+                    elif action == 'toggle':
                         if not armed:
                             if not editor.ready:
                                 message = '请先绘制并确认区域'
@@ -1452,9 +1679,14 @@ def run():
                             except Exception as error:
                                 message = 'Check sounds/ WAV files'
                                 print('[pet_guard]', message, error, flush=True)
-                                hardware.call('overlay', show_ui, (message, False, detector_status, armed))
+                                hardware.call('overlay', show_ui, (message, False, detector_status, armed,
+                                              '检查声音文件', (editor.ready, False, None), True, False, False))
                                 continue
                         armed = not armed
+                        if armed:
+                            stats.start()
+                        else:
+                            stats.stop('disarmed')
                         stop.set()
                         stop = threading.Event()
                         guard.reset_session()
@@ -1527,6 +1759,8 @@ def run():
                             message = status if status and status != 'No pets' else '快照: ' + (summary or status)
                             next_overlay = 0
                         # Queue a ready cue before encoding another animal's frame.
+                        if armed:
+                            stats.observe(guard.tracks, visible, now)
                         if armed and playback is None:
                             cue = guard.cue(visible, now)
                             if cue:
@@ -1588,9 +1822,7 @@ def run():
                     finally:
                         del frame
                 else:
-                    guard.absence.clear()
-                    guard.zone_clear_since = None
-                    guard.zone_clear_frames = 0
+                    guard.camera_poll(now)
                     if not stalled and now - last_frame > 2:
                         stalled = True
                         LOG.warning('No camera frames for 2s')
@@ -1604,14 +1836,25 @@ def run():
                         label = f'API重试 {int(guard.scene_retry-now)+1}s'
                     elif armed and now < guard.request_deadline(now) and guard.due_tracks(guard.last_visible, now):
                         label = f'API冷却 {int(guard.request_deadline(now)-now)+1}s'
-                    state = (message, playback is not None, detector_status, armed, label,
-                             (editor.ready, editor.drawing, editor.rect))
+                    # Cache only visible overlay inputs, not changing detection counts or
+                    # VLM details which are logged/drawn separately on the preview.
+                    ui_message = message if '保存失败' in message or 'WAV files' in message else ''
+                    state = (ui_message, playback is not None, '', armed, label,
+                             (editor.ready, editor.drawing, editor.rect), bool(config and key and detector.model is not None),
+                             request is not None, bool(editor.anchor))
                     if state != previous:
                         if hardware.call('overlay', show_ui, state):
                             previous = state
                     next_overlay = now + 0.2
             LOG.info('MaixPy requested exit (app.need_exit)')
+        except (KeyboardInterrupt, SystemExit):
+            stats.stop('app interrupted')
+            raise
+        except BaseException:
+            stats.stop('app failure')
+            raise
         finally:
+            stats.stop('app exiting')
             stop.set()
             guard.reset_session()
             LOG.info('Loop ending stage=%s health=%s', stage, process_health())

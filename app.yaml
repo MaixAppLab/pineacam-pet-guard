@@ -1,7 +1,7 @@
 id: pet_guard
 name: Pet Guard
 name[zh]: 宠物守门员
-version: 0.10.4
+version: 0.13.1
 author: OpenBMB_CamAI
 icon: icon.png
 desc: Multi-pet zone monitoring with local YOLO and MiniCPM-V
