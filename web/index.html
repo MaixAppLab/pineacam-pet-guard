@@ -1,33 +1,145 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#193e36">
-<title>Pet Guard · Guard statistics</title>
+<html lang="@@LANG@@"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#193e36">
+<title>{{brand}} · {{statistics}}</title>
 <style>
 :root{color-scheme:light;--ink:#173c34;--sub:#536c61;--paper:#f5f5ee;--card:#fffefa;--line:#d9dfd4;--forest:#193e36;--leaf:#9bd9b7;--apricot:#f3ba91;--shadow:0 7px 26px #24392b0b;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;color:var(--ink);background:var(--paper)}
 *{box-sizing:border-box}body{margin:0}main,nav,footer{max-width:1080px;margin:auto;padding:0 clamp(16px,4vw,48px)}header{border-bottom:1px solid var(--line);background:var(--card)}nav,.section-head,.identity,.session-head,.bottom{display:flex;align-items:center;justify-content:space-between;gap:12px}nav{height:60px}.brand{display:flex;align-items:center;gap:9px;font-weight:800}.mark{background:var(--forest);color:#fff;border-radius:11px;padding:6px 9px}.eyebrow{font-size:.7rem;font-weight:750;letter-spacing:.14em;text-transform:uppercase}.sub,small{color:var(--sub)}h1,h2,h3,p{margin:0}h1,h2{font-family:Georgia,serif;font-weight:500;letter-spacing:-.035em}h1{font-size:clamp(2.2rem,6vw,4rem);line-height:1.07;margin:8px 0}h2{font-size:clamp(1.6rem,4vw,2.2rem)}.hero{background:radial-gradient(ellipse at 110% 10%,#39765a 0,transparent 52%),var(--forest);color:#f7faed;border-radius:22px;padding:clamp(20px,4vw,42px);margin:26px 0}.hero .eyebrow,.hero p{color:#c3d9c9}.hero p{font-size:.95rem}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:24px;border-top:1px solid #ffffff35;padding-top:16px}.metric span,.metric b{display:block}.metric span{font-size:.77rem;color:#c3d9c9}.metric b{font-size:clamp(1.2rem,3vw,2rem);font-weight:620;font-variant-numeric:tabular-nums}.section-head{margin:30px 0 12px;align-items:baseline}.tag{display:inline-block;font-size:.76rem;font-weight:650;border-radius:20px;padding:4px 11px;background:#e6ece3;color:#385648}.active{background:#caeed5;color:#195337}.interrupted{background:#ffe2cd;color:#733c18}.offline{background:#ffe2cd;color:#733c18}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:12px}.card,.period{background:var(--card);border:1px solid var(--line);border-radius:17px;box-shadow:var(--shadow);padding:18px}.identity{justify-content:flex-start;min-width:0}.identity strong{overflow-wrap:anywhere}.portrait{display:inline-grid;place-items:center;flex:none;background:#dce9d9;color:#36644e;border-radius:50%;width:50px;height:50px;overflow:hidden;font-size:1.2rem;font-weight:750}.portrait img{width:100%;height:100%;object-fit:cover}.mini{width:32px;height:32px;font-size:.9rem}.identity small{display:block;text-transform:capitalize}.chart{margin:14px 0}.chart label{display:flex;justify-content:space-between;gap:8px;color:var(--sub);font-size:.82rem}.track{height:7px;border-radius:8px;background:#edf0e7;overflow:hidden;margin-top:5px}.fill{height:100%;background:#62a882}.warm{background:#d69567}.period{margin:10px 0}.session-head{flex-wrap:wrap}.pet-row{margin-top:12px;border-top:1px solid var(--line);padding-top:11px;display:grid;grid-template-columns:minmax(120px,1.5fr) repeat(4,minmax(0,1fr));align-items:center;gap:10px}.datum{font-size:.86rem}.datum small{display:block;font-size:.72rem}.period h3{font-size:1.03rem}.period .sub{font-size:.84rem;margin:4px 0}.empty{padding:16px;border:1px dashed var(--line);border-radius:12px;color:var(--sub)}footer{padding-top:20px;padding-bottom:28px}.bottom{border-top:1px solid var(--line);padding-top:16px;flex-wrap:wrap}button{font:inherit;font-size:.86rem;font-weight:650;background:var(--card);color:#884324;border:1px solid #dacbbb;padding:9px 14px;border-radius:9px;cursor:pointer}button:focus-visible{outline:3px solid #39876b}button:disabled{color:#787c72;cursor:not-allowed}#notice{min-height:1em;font-size:.85rem;color:#874426}
 @media(max-width:610px){.metrics{grid-template-columns:1fr 1fr}.hero{margin-top:16px}.pet-row{grid-template-columns:repeat(4,minmax(0,1fr))}.pet-row .identity{grid-column:1/-1}.section-head{align-items:center}.period{padding:14px}.bottom small{max-width:24em}}
+.navtools,.toolbar{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap}a.link{color:var(--ink);text-decoration:none;border:1px solid var(--line);border-radius:9px;padding:.35rem .8rem;font-weight:650}.editgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem 1rem}.editgrid label{display:grid;gap:.3rem;font-weight:600;font-size:.87rem}.wide{grid-column:1/-1}input,textarea,.editgrid select{font:inherit;color:var(--ink);background:var(--card);border:1px solid #a7b9ac;border-radius:8px;padding:.6rem;min-width:0;width:100%}textarea{resize:vertical}.editor{margin:.85rem 0}.editor .identity{margin-bottom:1rem}.toolbar{justify-content:space-between;padding:1rem 0}.primary{background:var(--forest);color:white}.editor fieldset{border:0;padding:0;min-width:0;margin:0}.editor input[type=file]{font-size:.76rem;border-style:dashed}.editor button{margin-left:auto}#feedback{min-height:1.5rem}button.primary:disabled{background:#d8e1d9;color:#536c61}[hidden]{display:none!important}@media(max-width:610px){.editgrid{grid-template-columns:1fr}.navtools{gap:.3rem}.editor{padding:14px}}
+.editgrid label{min-width:0;gap:.45rem;color:var(--sub)}
+.editgrid :is(input,select,textarea){background:white;min-height:46px;border-radius:11px;border-color:#c4d4c9;padding:.7rem .85rem;font-size:1rem;font-weight:450}
+.editgrid select{-webkit-appearance:none;appearance:none;cursor:pointer;padding-right:3rem;background:white url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 18 18'%3E%3Cpath d='M4 7l5 5 5-5' fill='none' stroke='%23296650' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 16px center}
+.editgrid :is(input,select,textarea):focus{outline:3px solid #9bd9b780;border-color:#39876b}
+.editgrid :is(input,select,textarea):disabled{background-color:#edf0e9;color:var(--sub);cursor:not-allowed}
+.asset{display:flex;align-items:center;gap:14px;border-top:1px solid var(--line);padding-top:14px;min-width:0}
+.asset-info{min-width:0;flex:1}.asset-info small{display:block;overflow-wrap:anywhere}.asset-info strong{font-size:.94rem}
+.asset button{color:var(--forest);background:#e3f3e9;border-color:#badfc9;min-height:44px;flex:none}
+.asset button:hover:enabled{background:#c3e9d2}.asset button:disabled{background:var(--paper);color:#707971;border-color:var(--line)}
+.asset .error{color:#9e4025}.asset .ready{color:#246045;font-weight:650}
+.media-note{font-size:.81rem;color:var(--sub);margin-top:.25rem}
+@media(max-width:480px){.asset{gap:8px}.asset button{padding:.5rem .65rem}.asset-info small{font-size:.76rem}}
+/* Use native Chinese sans faces and give the square glyphs room to breathe. */
+html:lang(zh) :is(h1,h2){
+  font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei","Noto Sans CJK SC","Noto Sans SC",system-ui,sans-serif;
+  font-weight:600;
+  letter-spacing:.025em;
+  line-height:1.3;
+}
+html:lang(zh) h1{font-size:clamp(2rem,5vw,3.25rem);margin:10px 0 12px}
+html:lang(zh) h2{font-size:clamp(1.35rem,3vw,1.8rem)}
 </style></head><body>
-<header><nav><div class="brand"><span class="mark" aria-hidden="true">PG</span> Pet Guard</div><span class="tag" id="state" role="status">Connecting…</span></nav></header>
-<main><section class="hero"><span class="eyebrow">PineaCam / Activity journal</span><h1>Guard statistics</h1><p>Zone visits and voice cues, at a glance.</p><div class="metrics" id="metrics"></div></section>
-<p id="notice" role="status"></p><section><div class="section-head"><h2>Your pets</h2><small>All periods</small></div><div class="grid" id="cards"></div></section>
-<section><div class="section-head"><h2>Guard periods</h2><small>Latest first</small></div><div id="periods"></div></section></main>
-<footer><div class="bottom"><small id="updated">Waiting for device…</small><button id="reset" disabled>Reset statistics</button></div></footer>
+<header><nav><div class="brand"><span class="mark" aria-hidden="true">{{mark}}</span> {{brand}}</div><div class="navtools"><span class="tag" id="state" role="status">{{connecting}}</span><a class="link" id="switch" href="/settings">{{settings}}</a></div></nav></header>
+<main><section class="hero"><span class="eyebrow">{{journal}}</span><h1>{{statistics}}</h1><p>{{intro}}</p><div class="metrics" id="metrics"></div></section>
+<p id="notice" role="status"></p><section><div class="section-head"><h2>{{yourPets}}</h2><small>{{allPeriods}}</small></div><div class="grid" id="cards"></div></section>
+<section><div class="section-head"><h2>{{periods}}</h2><small>{{latest}}</small></div><div id="periods"></div></section></main>
+<footer><div class="bottom"><small id="updated">{{waiting}}</small><button id="reset" disabled>{{reset}}</button></div></footer>
+<main id="settings" hidden><section class="hero"><span class="eyebrow">{{configuration}}</span><h1>{{petSettings}}</h1><p>{{editorIntro}}</p></section>
+<form id="editor"><div class="section-head"><h2>{{profiles}}</h2><small>{{capacity}}</small></div><p class="sub">{{required}}</p>
+<div id="forms"></div><div class="toolbar"><button type="button" id="add" disabled>{{add}}</button><button class="primary" id="save" disabled>{{save}}</button></div><p id="feedback" role="status"></p></form></main>
 <script>
-'use strict';
+ 'use strict';
+const strings=@@STRINGS@@;
+function t(key,values={}){
+  const text=Object.hasOwn(strings,key)?strings[key]:key;
+  return text.replace(/\{(\w+)\}/g,(_,field)=>values[field]??'');
+}
+async function apiError(response){
+  try{return (await response.json()).error||t('invalid')}catch{return t('invalid')}
+}
 const $=id=>document.getElementById(id), zero={visits:0,seconds:0,warnings:0,praise:0};
 function node(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
-function duration(v){if(v==null)return '—';const n=Math.floor(v);return n>=3600?`${Math.floor(n/3600)}h ${Math.floor(n/60)%60}m`:n>=60?`${Math.floor(n/60)}m ${n%60}s`:`${n}s`}
-function identity(name,profile,mini=false){const head=node('div','identity'),portrait=node('span','portrait'+(mini?' mini':''),name.slice(0,1).toUpperCase());portrait.setAttribute('aria-hidden','true');if(profile?.avatar){const img=node('img');img.alt='';img.loading='lazy';img.onerror=()=>portrait.replaceChildren(document.createTextNode(name.slice(0,1).toUpperCase()));img.src=profile.avatar;portrait.replaceChildren(img)}head.append(portrait);const label=node('div');label.append(node('strong','',name));if(!mini&&profile?.species)label.append(node('small','',profile.species));head.append(label);return head}
+function duration(v){if(v==null)return '—';const n=Math.floor(v);return t(n>=3600?'hours':n>=60?'minutes':'seconds',{h:Math.floor(n/3600),m:Math.floor(n/60)%60,s:n%60})}
+const paw='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#dce9d9"/><g fill="#36644e"><ellipse cx="32" cy="41" rx="14" ry="11"/><circle cx="13" cy="29" r="5"/><circle cx="24" cy="20" r="6"/><circle cx="40" cy="20" r="6"/><circle cx="51" cy="29" r="5"/></g></svg>');
+function identity(name,profile,mini=false){const head=node('div','identity'),portrait=node('span','portrait'+(mini?' mini':'')),img=node('img');portrait.setAttribute('aria-hidden','true');img.alt='';img.loading='lazy';img.onerror=()=>{img.onerror=null;img.src=paw};img.src=profile?.avatar||paw;portrait.append(img);head.append(portrait);const label=node('div');label.append(node('strong','',name));if(!mini&&profile?.species)label.append(node('small','',t(profile.species)));head.append(label);return head}
 function chart(title,val,max,time=false){const c=node('div','chart'),line=node('label'),bar=node('div','track'),fill=node('div','fill'+(time?'':' warm'));line.append(node('span','',title),node('b','',time?duration(val):val));fill.style.width=`${100*val/Math.max(1,max)}%`;bar.append(fill);c.append(line,bar);return c}
 function datum(title,value){const d=node('div','datum');d.append(node('small','',title),node('b','',value));return d}
-const stamp=t=>new Date(t*1000).toLocaleString(undefined,{month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit'});
+const stamp=t=>new Date(t*1000).toLocaleString(document.documentElement.lang,{month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit'});
 function render(r){const profiles=r.profiles||{},names=[...new Set([...Object.keys(profiles),...Object.keys(r.pets)])].filter(n=>n.trim().toLowerCase()!=='unknown');const stats=n=>Object.hasOwn(r.pets,n)?r.pets[n]:zero;
 const totals=names.reduce((a,n)=>{a.visits+=stats(n).visits;a.warnings+=stats(n).warnings;return a},{visits:0,warnings:0});
-$('metrics').replaceChildren(...[['Guard periods',r.sessions.length],['Recorded time',duration(r.seconds)],['Pet visits',totals.visits],['Warnings played',totals.warnings]].map(([k,v])=>{const m=node('div','metric');m.append(node('span','',k),node('b','',v));return m}));
+$('metrics').replaceChildren(...[[t('periods'),r.sessions.length],[t('recorded'),duration(r.seconds)],[t('petVisits'),totals.visits],[t('warningsPlayed'),totals.warnings]].map(([k,v])=>{const m=node('div','metric');m.append(node('span','',k),node('b','',v));return m}));
 const longest=Math.max(1,...names.map(n=>stats(n).seconds)),most=Math.max(1,...names.map(n=>stats(n).warnings));
-$('cards').replaceChildren(...names.map(n=>{const p=stats(n),c=node('article','card');c.append(identity(n,profiles[n]),chart('Time in zone',p.seconds,longest,true),chart('Warnings',p.warnings,most),node('small','',`${p.visits} visits · ${p.praise} praise cues`));return c}));if(!names.length)$('cards').append(node('p','empty','No pet profiles available.'));
-const periods=document.createDocumentFragment();for(const s of r.sessions){const c=node('article','period'),head=node('div','session-head');head.append(node('h3','',stamp(s.start)),node('span','tag '+s.status,s.status==='active'?'In progress':s.status==='completed'?'Completed':'Interrupted'));c.append(head,node('p','sub',`${s.end==null?(s.status==='active'?'Still running':'End not recorded'):'Ended '+stamp(s.end)} · ${duration(s.seconds)} guard time`));
-const rows=Object.entries(s.pets).filter(([n])=>n.trim().toLowerCase()!=='unknown');for(const [n,p] of rows){const row=node('div','pet-row');row.append(identity(n,profiles[n],true),datum('Visits',p.visits),datum('Zone time',duration(p.seconds)),datum('Warnings',p.warnings),datum('Praise',p.praise));c.append(row)}if(!rows.length)c.append(node('small','', 'No identified pet visits recorded.'));periods.append(c)}$('periods').replaceChildren(periods);if(!r.sessions.length)$('periods').append(node('p','empty','No guard periods yet. Start guard mode on the camera to record your first period.'));
-$('state').textContent=r.armed?'● Guard active':'Guard off';$('state').className='tag'+(r.armed?' active':'');$('notice').textContent=r.error?'Storage error on the camera.':r.skipped?'Some incomplete journal entries were skipped.':'';$('updated').textContent=`Updated ${new Date().toLocaleTimeString()} · Local network · Refreshes every 5s`;$('reset').disabled=r.armed||!r.sessions.length;$('reset').title=r.armed?'Stop guard mode before resetting':''}
-let busy=false;async function refresh(){if(busy)return;busy=true;try{const res=await fetch('/api/stats',{cache:'no-store'});if(!res.ok)throw Error();render(await res.json())}catch(e){$('state').textContent='Disconnected';$('state').className='tag offline';$('notice').textContent='Cannot reach the camera. Showing the last available data.';$('reset').disabled=true}finally{busy=false}}
-$('reset').onclick=async()=>{if(!confirm('Delete all guard statistics? Pet settings and photos will be kept.'))return;$('reset').disabled=true;try{const res=await fetch('/api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:'{"confirm":true}'});if(!res.ok)alert(res.status===409?'Stop guard mode first.':'Could not reset statistics.')}catch(e){alert('Camera unreachable.')}await refresh()};refresh();setInterval(refresh,5000);
+$('cards').replaceChildren(...names.map(n=>{const p=stats(n),c=node('article','card');c.append(identity(n,profiles[n]),chart(t('timeInZone'),p.seconds,longest,true),chart(t('warnings'),p.warnings,most),node('small','',t('petSummary',p)));return c}));if(!names.length)$('cards').append(node('p','empty',t('emptyPets')));
+const periods=document.createDocumentFragment();for(const s of r.sessions){const c=node('article','period'),head=node('div','session-head');head.append(node('h3','',stamp(s.start)),node('span','tag '+s.status,s.status==='active'?t('active'):s.status==='completed'?t('completed'):t('interrupted')));c.append(head,node('p','sub',t('periodTime',{end:s.end==null?t(s.status==='active'?'running':'missingEnd'):t('ended',{time:stamp(s.end)}),duration:duration(s.seconds)})));
+const rows=Object.entries(s.pets).filter(([n])=>n.trim().toLowerCase()!=='unknown');for(const [n,p] of rows){const row=node('div','pet-row');row.append(identity(n,profiles[n],true),datum(t('visits'),p.visits),datum(t('zoneTime'),duration(p.seconds)),datum(t('warnings'),p.warnings),datum(t('praise'),p.praise));c.append(row)}if(!rows.length)c.append(node('small','', t('emptyVisits')));periods.append(c)}$('periods').replaceChildren(periods);if(!r.sessions.length)$('periods').append(node('p','empty',t('emptyPeriods')));
+$('state').textContent=r.armed?'● '+t('guardOn'):t('guardOff');$('state').className='tag'+(r.armed?' active':'');$('notice').textContent=r.error?t('storageError'):r.skipped?t('skipped'):'';$('updated').textContent=t('updated',{time:new Date().toLocaleTimeString(document.documentElement.lang)});$('reset').disabled=r.armed||!r.sessions.length;$('reset').title=r.armed?t('stopFirst'):''}
+let busy=false;async function refresh(){if(busy)return;busy=true;try{const res=await fetch('/api/stats',{cache:'no-store'});if(!res.ok)throw Error();render(await res.json())}catch(e){$('state').textContent=t('disconnected');$('state').className='tag offline';$('notice').textContent=t('stale');$('reset').disabled=true}finally{busy=false}}
+$('reset').onclick=async()=>{if(!confirm(t('resetConfirm')))return;$('reset').disabled=true;try{const res=await fetch('/api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:'{"confirm":true}'});if(!res.ok)alert(res.status===409?t('stopFirst'):t('resetFailed'));}catch(e){alert(t('unreachable'))}await refresh()};
+if(location.pathname!=='/settings'){refresh();setInterval(refresh,5000)}else{
+ document.querySelector('main').hidden=true;document.querySelector('footer').hidden=true;$('settings').hidden=false;$('switch').href='/';$('switch').textContent=t('dashboard');document.title=t('brand')+' · '+t('settings');
+ let draft=[],revision='',media={images:[],sounds:[]},profiles={},locked=true,dirty=false,saving=false;
+ const previews=new WeakMap();
+ const tell=s=>$('feedback').textContent=s;
+ function controls(){ $('save').disabled=locked||saving||!dirty;$('add').disabled=locked||saving||draft.length>=12;
+   document.querySelectorAll('.editor fieldset').forEach(f=>f.disabled=locked||saving);
+   $('save').textContent=saving?t('saving'):t('save'); }
+ function changed(){dirty=true;tell(t('unsaved'));controls()}
+ function build(){const cards=document.createDocumentFragment();draft.forEach((p,i)=>{
+   const card=node('article','card editor'), f=node('fieldset'), grid=node('div','editgrid');card.append(f);cards.append(card);
+   const heading=identity(p.name||t('newPet'),previews.get(p)||profiles[p.name]);const remove=node('button','',t('remove'));remove.type='button';remove.disabled=draft.length===1;
+   remove.onclick=()=>{if(confirm(t('removeConfirm',{name:p.name||t('newPet')}))){draft.splice(i,1);changed();build()}};heading.append(remove);f.append(heading,grid);
+   function field(title,key,choices,wide=false){const l=node('label',wide?'wide':'',title), e=node(choices?'select':key==='description'?'textarea':'input');
+     if(choices)for(const [v,label] of choices)e.append(new Option(label,v));
+     e.value=key==='colors'?p.colors.join(', '):String(p[key]??'');e.required=!['avatar','enter_wav','exit_wav'].includes(key);
+     if(key==='name')e.maxLength=48;if(key==='description'){e.maxLength=600;e.rows=2}e.oninput=()=>{p[key]=key==='colors'?e.value.split(/[,，]/).map(s=>s.trim()).filter(Boolean):key==='allowed'?e.value==='true':e.value;changed()};l.append(e);grid.append(l);return l}
+   field(t('name'),'name');field(t('species'),'species',[['dog',t('dog')],['cat',t('cat')]]);field(t('size'),'size',['small','medium','large'].map(v=>[v,t(v)]));field(t('permission'),'allowed',[['true',t('allow')],['false',t('deny')]]);field(t('colors'),'colors',null,true);field(t('description'),'description',null,true);
+   for(const [key,title,kind,files,defaultFile] of [['avatar',t('avatar'),'avatar',media.images,''],['enter_wav',t('enter_wav'),'wav',media.sounds,'unauthorized_entry.wav'],['exit_wav',t('exit_wav'),'wav',media.sounds,'approved_exit.wav']]){
+     const photo=kind==='avatar';
+     const fallback=photo?['.jpg','.png','.jpeg'].map(ext=>p.name+ext).find(file=>files.includes(file)):defaultFile;
+     if(!files.includes(p[key]))p[key]=fallback||'';
+     const row=node('div','wide asset'), info=node('div','asset-info');
+     const current=node('small','',p[key]?(p[key]===defaultFile?t('default'):'')+p[key]:t('paw'));
+     const status=node('small');status.setAttribute('role','status');
+     info.append(node('strong','',title),current,status);
+     const input=node('input');input.type='file';input.hidden=true;input.accept=photo?'image/png,image/jpeg':'.wav';
+     const replace=node('button','',photo?t('replacePhoto'):t('replaceWav'));replace.type='button';
+     replace.setAttribute('aria-label',t('replaceLabel',{title,name:p.name||t('newPet')}));
+     replace.onclick=()=>{if(!locked&&!saving)input.click()};
+     input.onchange=async()=>{
+       const file=input.files[0];input.value='';if(!file||locked||saving)return;
+       status.className='error';
+       if(file.size>2097152){status.textContent=t('fileLimit');return}
+       saving=true;controls();replace.textContent=t('uploading');status.textContent='';
+       try{
+         const r=await fetch('/api/media',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Pet-Media':kind},body:file});
+         if(!r.ok)throw Error(await apiError(r));
+         const {filename}=await r.json();if(!files.includes(filename))files.push(filename);
+         p[key]=filename;current.textContent=file.name;
+         if(photo){
+           const old=previews.get(p);if(old)URL.revokeObjectURL(old.avatar);
+           const avatar=URL.createObjectURL(file);previews.set(p,{avatar,species:p.species});
+           heading.querySelector('img').src=avatar;
+         }
+         changed();status.className='ready';status.textContent=t('readySave');
+       }catch(e){status.textContent=t('uploadFailed',{error:e instanceof TypeError?t('unreachable'):e.message})}
+       finally{saving=false;replace.textContent=photo?t('replacePhoto'):t('replaceWav');controls()}
+     };
+     row.append(info,input,replace);grid.append(row);
+   }
+   grid.append(node('p','wide media-note',t('mediaNote')));
+ });$('forms').replaceChildren(cards);controls()}
+ async function load(){try{const [r,s]=await Promise.all([fetch('/api/pets',{cache:'no-store'}),fetch('/api/stats',{cache:'no-store'})]);if(!r.ok)throw Error(r.statusText);const data=await r.json();profiles=s.ok?(await s.json()).profiles:{};draft=data.pets;media=data.media;revision=data.revision;locked=data.armed!==false;dirty=false;$('state').textContent=locked?t('readOnly'):t('guardOff');build();tell(locked?t('stopEdit'):'')}catch(e){revision='';locked=true;controls();tell(t('loadError'))}}
+ $('add').onclick=()=>{draft.push({name:'',species:'dog',size:'small',colors:[],description:'',allowed:true});changed();build();$('forms').lastChild.querySelector('input').focus()};
+ $('editor').onsubmit=async e=>{
+   e.preventDefault();if(locked||saving||!dirty)return;
+   saving=true;controls();
+   try{
+     const r=await fetch('/api/pets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision,pets:draft})});
+     if(!r.ok)throw Error(await apiError(r));
+     dirty=false;window.location.replace('/');
+   }catch(e){saving=false;controls();tell(t('saveError',{error:e instanceof TypeError?t('unreachable'):e.message}))}
+ };
+ // Poll only the guard flag: do not rebuild the form or discard unsaved inputs.
+ async function watchGuard(){
+   if(!saving && revision){
+     const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),3000);
+     try{const r=await fetch('/api/guard-state',{cache:'no-store',signal:abort.signal});
+       if(!r.ok)throw Error();const {armed}=await r.json();if(typeof armed!=='boolean')throw Error();
+       if(!saving){const wasLocked=locked;locked=armed;controls();$('state').textContent=armed?t('readOnly'):t('guardOff');
+         if(armed)tell(t('stopEdit'));else if(wasLocked)tell(dirty?t('draftKept'):t('editEnabled'));}
+     }catch(e){locked=true;controls();$('state').textContent=t('offlineReadOnly');tell(t('editPaused'));}finally{clearTimeout(timeout)}
+   }
+   setTimeout(watchGuard,1000);
+ }
+ window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});load().then(watchGuard);
+}
 </script></body></html>

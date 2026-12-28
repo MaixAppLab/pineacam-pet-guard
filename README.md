@@ -52,6 +52,20 @@ dependencies, model files, credentials or policy migration are introduced.
 
 ## Local development configuration
 
+### Interface language
+
+Set `"language": "zh"` (Simplified Chinese, default) or `"language": "en"`
+in the running project's `config/policy.json`. Restart Pet Guard and refresh
+the browser. Missing or unsupported language values select Chinese. The camera,
+dashboard and web editor share `config/i18n.json`. Its top-level keys are
+`zh` and `en`; keep the same message keys and placeholders in both sections.
+Missing English strings fall back to Chinese. Copy it with the project;
+for temporary MaixVision runs you may instead put it on the board at
+`/root/.local/share/pet_guard/dashboard/i18n.json`. Keep the web template and
+main.py on the same version. The template is rendered by Pet Guard, not by
+opening the HTML directly. Names, user-entered descriptions, coat colors,
+filenames, recordings, model prompts and diagnostic logs are not translated.
+
 ### Request scheduling (v0.7.1)
 
 The app loads `config/pets.json`. Startup
@@ -110,7 +124,7 @@ and securely. The project is in active development, so this is not an installer.
 ssh root@BOARD_IP 'umask 077; mkdir -p /tmp/pet_guard/config'
 scp main.py guard_stats.py root@BOARD_IP:/tmp/pet_guard/
 scp -r web root@BOARD_IP:/tmp/pet_guard/
-scp config/pets.json config/policy.json root@BOARD_IP:/tmp/pet_guard/config/
+scp config/pets.json config/policy.json config/i18n.json root@BOARD_IP:/tmp/pet_guard/config/
 scp -r prompts root@BOARD_IP:/tmp/pet_guard/
 ssh root@BOARD_IP 'mkdir -p /tmp/pet_guard/sounds'
 scp sounds/approved_exit.wav sounds/unauthorized_entry.wav root@BOARD_IP:/tmp/pet_guard/sounds/
@@ -127,6 +141,34 @@ cue files are generic speech, and can be replaced with user-recorded WAVs at
 
 ### LAN statistics dashboard (v0.12.0)
 
+**Web pet editor (v0.14.0):** choose **Settings** in the header, or open
+`/settings` on the same board address. All pet cards are on one responsive page.
+The open page checks guard status every second and disables all editing when
+guard is active or the device cannot be reached. Stopping guard enables the
+form again without discarding drafts. Saves and uploads are also rejected on
+the board while armed, independent of browser polling. Set the optional
+`avatar` filename explicitly before renaming a pet to retain its existing photo.
+Stop guard before editing. Add/edit profiles, confirm removal, then **Save
+changes**. Keep at least one pet. Names must be unique and the appearance
+description, coat colors, species and size are required. No photo is required:
+automatic portraits use the existing name-matched image or a default paw.
+Entry and exit sounds default to `unauthorized_entry.wav` and `approved_exit.wav`.
+Each media row shows the current file or default. Use **Replace photo** or
+**Replace WAV** to upload a replacement. Save changes to return to the dashboard;
+failed saves keep your draft in the editor. Use JPEG/PNG (max 2 MiB) and 24 kHz mono
+16-bit PCM WAV (max 10 seconds). Uploaded files are kept even if you discard
+a draft. Deleting or renaming a profile does not alter historical statistics.
+
+On the first web save, effective profiles (including touchscreen permissions)
+are saved to `/root/.local/share/pet_guard/profiles.json`. This becomes the
+authoritative profile list for web, touchscreen and guard, surviving MaixVision
+redeployments; `config/pets.json` remains the initial seed. Uploads live under
+`/root/.local/share/pet_guard/media/`. Policy, zone, histories and API key are
+unchanged. The guard reloads profiles while disarmed without a restart. A stale
+browser revision is rejected rather than overwriting another editor's changes.
+This local editor has no account/PIN: anyone with access to the trusted LAN
+can edit profiles while guard is off. Do not expose port 8080 to the internet.
+
 The overview shows all configured pets (including those with zero visits),
 photo cards and comparison bars for observed time and warnings. Every guard
 period appears newest first, with its times, status and identified-pet totals;
@@ -134,7 +176,7 @@ no dropdown or timeline. Unidentified observations remain in the local journal
 but are excluded from dashboard pet metrics. Total guard time covers the whole
 session. The LAN service exposes only JPG/PNG avatars for configured pets from
 the executing project's `pet_images/`, up to 2 MiB per file. Missing or invalid
-photos fall back to initials. Photos are visible to trusted LAN viewers, not
+photos fall back to a paw avatar.
 sent to MAP. Restart the app after adding or renaming photos.
 
 Run the app, leave Guard OFF, and open the URL printed after `[pet_guard] LAN page:`
@@ -150,6 +192,7 @@ directory on your computer. They install only the backend helper and page:
 ```bash
 ssh root@BOARD_IP 'umask 077; mkdir -p /root/.local/share/pet_guard/dashboard/web'
 scp guard_stats.py root@BOARD_IP:/root/.local/share/pet_guard/dashboard/
+scp config/i18n.json root@BOARD_IP:/root/.local/share/pet_guard/dashboard/
 scp web/index.html root@BOARD_IP:/root/.local/share/pet_guard/dashboard/web/
 ```
 

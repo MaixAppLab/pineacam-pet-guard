@@ -12,6 +12,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
 from socketserver import TCPServer
 import json
+import html
+import re
+import hashlib
+import io
 import logging
 import signal
 from logging.handlers import RotatingFileHandler
@@ -96,11 +100,51 @@ SINGLE_PET_CONFIDENCE = 0.90
 TRACK_LOW_SCORE = 0.10
 TARGETS = {"cat", "dog"}
 DATA = Path("/root/.local/share/pet_guard")
+
+
+def load_language(root):
+    directory = root/'config'
+    try:
+        language = json.loads((directory/'policy.json').read_text(encoding='utf-8')).get('language')
+    except (OSError,ValueError,AttributeError):
+        language = None
+    language = 'en' if language == 'en' else 'zh'
+    path = directory/'i18n.json'
+    if not path.is_file():
+        path = DATA/'dashboard/i18n.json'
+    catalog = json.loads(path.read_text(encoding='utf-8'))
+    selected = catalog.get(language, {})
+    return language, {key: selected.get(key) or default for key, default in catalog['zh'].items()}
+
+
+LANGUAGE, STRINGS = load_language(Path(__file__).resolve().parent)
+
+
+def tr(key, **values):
+    return STRINGS[key].format(**values)
+
+
+def localized_page(source):
+    strings = json.dumps(STRINGS,ensure_ascii=False).replace('<', r'\u003c')
+    page = re.sub(r'{{(\w+)}}',lambda m: html.escape(tr(m[1])),source)
+    return page.replace('@@LANG@@', LANGUAGE).replace('@@STRINGS@@',strings).encode('utf-8')
 VLM = "MiniCPM-V-4.7-35B-A3B"
 APPROACH_TTL = 12
 TRACK_RETENTION = 1.0
 MAX_DETECTIONS = 16
 MAX_TRACKS = 32
+PROFILE_LOCK = threading.RLock()
+PROFILE_REV = 0
+
+
+def media_file(root, folder, name):
+    if not isinstance(name,str) or not name or Path(name).name != name or name in ('.','..'):
+        return None
+    for base in (DATA/'media'/folder, root/folder):
+        p = base/name
+        if not p.is_symlink() and p.is_file() and p.resolve().parent == base.resolve():
+            return p
+    return None
 
 
 def process_health():
@@ -133,7 +177,6 @@ def timing(message):
 
 def dashboard_profiles(root):
     """Allowlist only configured pet images. Never accept filenames from HTTP."""
-    folder = (root / 'pet_images').resolve()
     profiles, avatars = {}, {}
     try:
         pets = json.loads(profile_path(root).read_text(encoding='utf-8'))['pets']
@@ -146,10 +189,10 @@ def dashboard_profiles(root):
             for file in files:
                 if not isinstance(file,str) or Path(file).name != file:
                     continue
-                path = folder / file
-                mime = {'.jpg':'image/jpeg','.jpeg':'image/jpeg','.png':'image/png'}.get(path.suffix.lower())
-                if mime and not path.is_symlink() and path.is_file():
-                    route = '/avatars/' + str(len(avatars))
+                path = media_file(root,'pet_images',file)
+                mime = {'.jpg':'image/jpeg','.jpeg':'image/jpeg','.png':'image/png'}.get(Path(file).suffix.lower())
+                if mime and path:
+                    route = '/avatars/' + hashlib.sha256(file.encode()).hexdigest()[:24]
                     avatars[route] = (path, mime)
                     profile['avatar'] = route
                     break
@@ -159,14 +202,29 @@ def dashboard_profiles(root):
 
 
 class LanPageHandler(BaseHTTPRequestHandler):
+    def editor_error(self, status, message):
+        # HTTP reason phrases cannot carry Chinese; use a UTF-8 JSON body.
+        body = json.dumps({'error': message}, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header('Content-Type','application/json; charset=utf-8')
+        self.send_header('Content-Length',str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         route = self.path.split('?',1)[0]
         if route == '/':
             body, mime = self.server.page, 'text/html; charset=utf-8'
+        elif route == '/api/guard-state':
+            with self.server.stats.lock:
+                body = json.dumps({'armed': self.server.stats.active is not None}).encode()
+            mime = 'application/json; charset=utf-8'
         elif route == '/api/stats':
             try:
                 report = self.server.stats.report()
-                report['profiles'] = self.server.profiles
+                with PROFILE_LOCK:
+                    self.server.refresh_profiles()
+                    report['profiles'] = self.server.profiles
                 for group in [report, *report['sessions']]:
                     group['pets'].pop('unknown', None)
                     group.pop('events', None)
@@ -174,10 +232,26 @@ class LanPageHandler(BaseHTTPRequestHandler):
             except OSError:
                 self.send_error(503); return
             mime = 'application/json; charset=utf-8'
-        elif route in self.server.avatars:
-            path, mime = self.server.avatars[route]
+        elif route == '/settings':
+            body, mime = self.server.page, 'text/html; charset=utf-8'
+        elif route == '/api/pets':
             try:
-                if path.is_symlink() or path.resolve().parent != self.server.image_folder:
+                with PROFILE_LOCK:
+                    pets, revision = web_profiles(self.server.root)
+                    body = json.dumps(dict(pets=pets,revision=revision,armed=self.server.stats.active is not None,
+                                           media=media_choices(self.server.root))).encode()
+                mime = 'application/json; charset=utf-8'
+            except (OSError,ValueError,KeyError):
+                self.send_error(503); return
+        elif route.startswith('/avatars/'):
+            with PROFILE_LOCK:
+                self.server.refresh_profiles()
+                entry = self.server.avatars.get(route)
+            if not entry:
+                self.send_error(404); return
+            path, mime = entry
+            try:
+                if media_file(self.server.root,'pet_images',path.name) != path:
                     raise ValueError()
                 with path.open('rb') as photo:
                     body = photo.read(2*1024*1024 + 1)
@@ -201,24 +275,47 @@ class LanPageHandler(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_POST(self):
-        if self.path != '/api/reset':
+        if self.path not in ('/api/reset','/api/pets','/api/media'):
             self.send_error(404); return
         # No PIN. Require browser same-origin JSON, not a cross-site form.
+        upload = self.path == '/api/media'
         if (self.headers.get('Origin') != 'http://' + self.headers.get('Host','')
-                or self.headers.get_content_type() != 'application/json'):
+                or self.headers.get_content_type() != ('application/octet-stream' if upload else 'application/json')):
             self.send_error(403); return
         try:
             size = int(self.headers.get('Content-Length','0'))
-            if not 0 < size <= 128:
+            if not 0 < size <= (2*1024*1024 if upload else 65536 if self.path == '/api/pets' else 128):
                 raise ValueError()
-            payload = json.loads(self.rfile.read(size))
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError()
+            if self.path != '/api/reset':
+                with PROFILE_LOCK, self.server.stats.lock:
+                    if self.server.stats.active is not None:
+                        self.editor_error(409,tr('stopEdit')); return
+                    if upload:
+                        reply = dict(filename=store_media(raw,self.headers.get('X-Pet-Media','')))
+                    else:
+                        payload = json.loads(raw)
+                        pets, rev = web_profiles(self.server.root)
+                        if not isinstance(payload,dict) or rev != payload.get('revision'):
+                            self.editor_error(409,tr('conflict')); return
+                        updated = validate_profiles(payload.get('pets'), self.server.root)
+                        save_managed_profiles(updated)
+                        reply = dict(revision=web_profiles(self.server.root)[1])
+                body = json.dumps(reply).encode()
+                self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(body)))
+                self.end_headers(); self.wfile.write(body); return
+            payload = json.loads(raw)
             if not isinstance(payload, dict) or payload.get('confirm') is not True:
                 raise ValueError()
-        except (TypeError, ValueError):
-            self.send_error(400); return
+        except (TypeError, ValueError, KeyError, wave.Error, EOFError) as error:
+            self.editor_error(400, str(error) if isinstance(error,ProfileError) else tr('invalid')); return
+        except OSError:
+            self.editor_error(503,tr('storageError')); return
         try:
             if not self.server.stats.reset():
-                self.send_error(409, 'Stop guard mode before resetting'); return
+                self.editor_error(409,tr('stopFirst')); return
         except OSError:
             self.send_error(503); return
         self.send_response(204); self.end_headers()
@@ -228,6 +325,11 @@ class LanPageHandler(BaseHTTPRequestHandler):
 
 
 class LanPageServer(ThreadingHTTPServer):
+    def refresh_profiles(self):
+        if self.revision != PROFILE_REV:
+            self.profiles, self.avatars = dashboard_profiles(self.root)
+            self.revision = PROFILE_REV
+
     def server_bind(self):
         # No reverse DNS lookup on startup (important on offline hotspots).
         TCPServer.server_bind(self)
@@ -243,7 +345,7 @@ class LanPageServer(ThreadingHTTPServer):
 def lan_page(host='0.0.0.0', port=8080, stats=None, profile_root=None):
     try:
         path = Path(__file__).resolve().parent/'web/index.html'
-        page = (path if path.is_file() else DATA/'dashboard/web/index.html').read_bytes()
+        page = localized_page((path if path.is_file() else DATA/'dashboard/web/index.html').read_text(encoding='utf-8'))
         server = LanPageServer((host, port), LanPageHandler)
     except OSError as error:
         print(f'[pet_guard] LAN page unavailable on port {port}: {error}', flush=True)
@@ -252,8 +354,8 @@ def lan_page(host='0.0.0.0', port=8080, stats=None, profile_root=None):
     with server:
         server.page = page
         root = profile_root or Path(__file__).resolve().parent
-        server.image_folder = (root / 'pet_images').resolve()
-        server.profiles, server.avatars = dashboard_profiles(root)
+        server.root,server.revision = root,-1
+        server.refresh_profiles()
         server.stats = stats if stats is not None else new_statistics()
         address = host
         if host == '0.0.0.0':
@@ -295,7 +397,7 @@ def exit_signal(error):
 
 def start():
     """Keep diagnostics on the board even if the IDE console disappears."""
-    print(f'[pet_guard] Starting v0.13.1 from {__file__}', flush=True)
+    print(f'[pet_guard] Starting v0.15.0 ({LANGUAGE}) from {__file__}', flush=True)
     with ExitStack() as cleanup:
         try:
             DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -314,7 +416,7 @@ def start():
                 cleanup.callback(faulthandler.disable)
         except (OSError, RuntimeError):
             print('[pet_guard] Board diagnostics partially unavailable', flush=True)
-        LOG.info('Starting v0.13.1 health=%s', process_health())
+        LOG.info('Starting v0.15.0 health=%s', process_health())
         try:
             run()
         except BaseException as error:
@@ -329,6 +431,9 @@ def start():
 
 
 def profile_path(root):
+    managed = DATA/'profiles.json'
+    if managed.is_file():
+        return managed
     return root / 'config/pets.json'
 
 
@@ -344,10 +449,99 @@ def permission_overrides(path):
 
 def effective_pets(profile, permissions):
     pets = json.loads(profile.read_text(encoding='utf-8'))['pets']
-    values = permission_overrides(permissions)
+    values = {} if profile == DATA/'profiles.json' else permission_overrides(permissions)
     for pet in pets:
         if pet['name'] in values:
             pet['allowed'] = values[pet['name']]
+    return pets
+
+
+class ProfileError(ValueError):
+    pass
+
+
+def web_profiles(root):
+    pets = effective_pets(profile_path(root),DATA/'permissions.json')
+    rev = hashlib.sha256(json.dumps(pets,sort_keys=True).encode()).hexdigest()
+    return pets, rev
+
+
+def media_choices(root):
+    def names(folder, extensions):
+        files = set()
+        for base in (root/folder,DATA/'media'/folder):
+            if base.is_dir():
+                files.update(p.name for p in base.iterdir() if p.suffix.lower() in extensions
+                             and not p.is_symlink() and p.is_file())
+        return sorted(files)
+    return dict(images=names('pet_images',{'.jpg','.jpeg','.png'}), sounds=names('sounds',{'.wav'}))
+
+
+def atomic_bytes(path, data):
+    path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+            temp = f.name; f.write(data); f.flush(); os.fsync(f.fileno())
+        os.replace(temp,path)
+    finally:
+        if temp and os.path.exists(temp): os.unlink(temp)
+
+
+def save_managed_profiles(pets):
+    global PROFILE_REV
+    atomic_bytes(DATA/'profiles.json',(json.dumps({'pets':pets},ensure_ascii=False,indent=2)+'\n').encode())
+    PROFILE_REV += 1
+
+
+def store_media(data, kind):
+    if kind == 'avatar' and data.startswith(b'\xff\xd8\xff'):
+        folder,ext = 'pet_images','.jpg'
+    elif kind == 'avatar' and data.startswith(b'\x89PNG\r\n\x1a\n'):
+        folder,ext = 'pet_images','.png'
+    elif kind == 'wav':
+        with wave.open(io.BytesIO(data),'rb') as w:
+            if (w.getframerate(),w.getnchannels(),w.getsampwidth()) != (24000,1,2) or not 0 < w.getnframes() <= 240000 or len(w.readframes(w.getnframes())) != 2*w.getnframes():
+                raise ProfileError(tr('badWav'))
+        folder,ext = 'sounds','.wav'
+    else:
+        raise ProfileError(tr('badFile'))
+    name = 'upload-'+hashlib.sha256(data).hexdigest()[:20]+ext
+    atomic_bytes(DATA/'media'/folder/name,data)
+    return name
+
+
+def validate_profiles(rows,root):
+    if not isinstance(rows,list) or not 1 <= len(rows) <= 12:
+        raise ProfileError(tr('badCount'))
+    pets, used = [], set()
+    for row in rows:
+        if not isinstance(row,dict): raise ProfileError(tr('badProfile'))
+        def text(key,limit):
+            v = row.get(key)
+            if not isinstance(v,str) or not v.strip() or len(v.strip())>limit:
+                raise ProfileError(tr('badField',field=tr(key),limit=limit))
+            return v.strip()
+        name = text('name',48)
+        if name.casefold() in used|{'unknown'} or any(c in name for c in '/\\') or not name.isprintable():
+            raise ProfileError(tr('badName'))
+        used.add(name.casefold())
+        colors = row.get('colors')
+        if not isinstance(colors,list) or not 1<=len(colors)<=12 or any(not isinstance(c,str) or not c.strip() or len(c)>40 for c in colors):
+            raise ProfileError(tr('badColors'))
+        if row.get('species') not in ('dog','cat') or row.get('size') not in ('small','medium','large') or type(row.get('allowed')) is not bool:
+            raise ProfileError(tr('badChoice'))
+        pet = dict(name=name,species=row['species'],size=row['size'],colors=[c.strip() for c in colors],
+                   description=text('description',600),allowed=row['allowed'])
+        for field,folder,exts,default in [('avatar','pet_images',{'.png','.jpg','.jpeg'},''),
+                ('enter_wav','sounds',{'.wav'},'unauthorized_entry.wav'),('exit_wav','sounds',{'.wav'},'approved_exit.wav')]:
+            filename=row.get(field) or default
+            if not filename: continue
+            if not isinstance(filename,str) or Path(filename).suffix.lower() not in exts or not media_file(root,folder,filename):
+                raise ProfileError(tr('missingMedia',field=tr(field)))
+            if folder=='sounds': wav_pcm(media_file(root,folder,filename))
+            pet[field]=filename
+        pets.append(pet)
     return pets
 
 
@@ -357,7 +551,7 @@ def cue_paths(root, pet):
         filename = pet.get(field, default)
         if not isinstance(filename, str) or Path(filename).name != filename or not filename.endswith('.wav'):
             raise ValueError('Expected a WAV filename')
-        path = root / 'sounds' / filename
+        path = media_file(root,'sounds',filename) or root/'sounds'/filename
         if not path.is_file() and filename != default:
             print(f'[pet_guard] {pet["name"]}: missing {filename}; using generic {default}', flush=True)
             path = root / 'sounds' / default
@@ -552,8 +746,7 @@ def _busy_marker():
             marker.write(owner)
     except FileExistsError:
         raise RuntimeError(
-            f"松果CAM硬件正在被占用: {BUSY}; "
-            "请先退出首页应用、O5 Harness或另一个调试进程"
+            tr('hardwareBusy',path=BUSY)
         )
 
     try:
@@ -709,17 +902,17 @@ class DeviceTheme:
 
 def device_controls(ready, drawing, can_confirm, armed, busy, available):
     if drawing:
-        return [('重新绘制','working','redraw'),
-                ('确认区域','primary','confirm') if can_confirm else ('','hidden',None),
-                ('取消绘制','secondary','cancel')]
-    edit = ('停止看守后绘制' if armed else '处理中…','disabled',None) if armed or busy else (
-        '重置区域' if ready else '绘制区域','secondary','draw')
+        return [(tr('redraw'),'working','redraw'),
+                (tr('confirm'),'primary','confirm') if can_confirm else ('','hidden',None),
+                (tr('cancel'),'secondary','cancel')]
+    edit = (tr('stopDraw') if armed else tr('busy'),'disabled',None) if armed or busy else (
+        tr('resetZone') if ready else tr('draw'),'secondary','draw')
     if armed:
-        guard = ('停止看守','stop','toggle')
+        guard = (tr('stop'),'stop','toggle')
     elif ready and available and not busy:
-        guard = ('开始看守','primary','toggle')
+        guard = (tr('start'),'primary','toggle')
     else:
-        guard = ('请先绘制' if not ready else ('请检查配置' if not available else '请稍候…'),'disabled',None)
+        guard = (tr('drawFirst') if not ready else (tr('checkConfig') if not available else tr('wait')),'disabled',None)
     return [edit,guard]
 
 
@@ -743,6 +936,12 @@ class PetSettings:
         return self.pets[self.index]
 
     def set_allowed(self, value, sounds):
+        with PROFILE_LOCK:
+            return self._set_allowed(value, sounds)
+
+    def _set_allowed(self, value, sounds):
+        if self.path != profile_path(self.root):
+            raise ValueError('Profile changed; reopen settings')
         data = json.loads(self.path.read_text(encoding='utf-8'))
         name = self.pet['name']
         matches = [p for p in data['pets'] if p['name'] == name]
@@ -752,6 +951,13 @@ class PetSettings:
         if paths:
             for path in paths:
                 wav_pcm(path)
+        if self.path == DATA/'profiles.json':
+            matches[0]['allowed'] = value
+            save_managed_profiles(data['pets'])
+            self.pet['allowed'] = value
+            if paths is None: sounds.pop(name,None)
+            else: sounds[name]=paths
+            return
         values = permission_overrides(self.permissions)
         values[name] = value
         self.permissions.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -788,10 +994,10 @@ class PetSettings:
             if 390 <= x < 620 and 285 <= y < 381:
                 try:
                     self.set_allowed(y < 333, sounds)
-                    self.notice = '已保存 · 重启后仍保留'
+                    self.notice = tr('saved')
                 except (OSError, ValueError, TypeError, KeyError, wave.Error, EOFError) as error:
                     print(f'[pet_guard] Permission not verified: {self.permissions.resolve()} ({type(error).__name__})', flush=True)
-                    self.notice = '未保存 · 请检查配置和声音文件'
+                    self.notice = tr('notSaved')
             return
         if 390 <= x < 620 and 234 <= y < 283:
             self.menu = True
@@ -810,8 +1016,8 @@ class PetSettings:
         for filename in filenames:
             if not isinstance(filename, str) or Path(filename).name != filename:
                 continue
-            path = (folder / filename).resolve()
-            if path.parent != folder or not path.is_file():
+            path = media_file(self.root,'pet_images',filename)
+            if path is None:
                 continue
             try:
                 thumb = image.load(str(path)).resize(144,144,image.Fit.FIT_COVER).to_format(fmt)
@@ -837,31 +1043,31 @@ class PetSettings:
     def render(self, image, fmt, saving=False):
         t = DeviceTheme(image)
         c = image.Image(WIDTH,HEIGHT,fmt,bg=t.paper)
-        t.button(c,520,4,112,48,'‹ 返回','secondary')
+        t.button(c,520,4,112,48,tr('back'),'secondary')
         t.panel(c,12,60,616,168,t.card,12)
         self.avatar(c,image,fmt)
         p = self.pet
-        t.text(c,190,75,p['name']); t.text(c,190,116,f"种类  {p.get('species','')}    体型  {p.get('size','')}",t.sub)
-        t.text(c,190,158,'颜色  '+', '.join(map(str,p.get('colors',[]))),t.sub,True)
-        t.panel(c,12,232,616,55,t.card,12); t.text(c,24,247,'守护区域权限')
-        permission = '允许' if p['allowed'] else '不允许'
-        t.button(c,390,234,230,49,'保存中…' if saving else permission,
+        t.text(c,190,75,p['name']); t.text(c,190,116,tr('profileLine',species=STRINGS.get(p.get('species'),''),size=STRINGS.get(p.get('size'),'')),t.sub)
+        t.text(c,190,158,tr('colorLine',colors=', '.join(map(str,p.get('colors',[])))),t.sub,True)
+        t.panel(c,12,232,616,55,t.card,12); t.text(c,24,247,tr('permission'))
+        permission = tr('allow') if p['allowed'] else tr('deny')
+        t.button(c,390,234,230,49,tr('saving') if saving else permission,
                  'working' if self.menu or saving else 'secondary')
         t.panel(c,12,302,616,78,t.card,12)
-        t.text(c,24,312,'描述：'+str(p.get('description','')),t.sub,True)
+        t.text(c,24,312,tr('descLine',description=p.get('description','')),t.sub,True)
         c.draw_rect(0,383,WIDTH,97,t.paper,-1); t.text(c,24,390,self.notice,t.sub)
-        t.button(c,8,422,160,52,'‹ 上一只','disabled' if self.index == 0 else 'secondary')
-        t.button(c,472,422,160,52,'下一只 ›','disabled' if self.index+1 == len(self.pets) else 'secondary')
+        t.button(c,8,422,160,52,tr('previous'),'disabled' if self.index == 0 else 'secondary')
+        t.button(c,472,422,160,52,tr('next'),'disabled' if self.index+1 == len(self.pets) else 'secondary')
         t.text(c,286,438,f'{self.index+1} / {len(self.pets)}',t.sub)
         if self.menu and not saving:
             for i,value in enumerate((True,False)):
                 chosen = p['allowed'] is value
-                t.button(c,390,285+48*i,230,48,'允许' if value else '不允许',
+                t.button(c,390,285+48*i,230,48,tr('allow') if value else tr('deny'),
                          'primary' if chosen else 'secondary')
         return c
 
 
-def overlay(image, fmt, message, playing, detector_status, armed, api_status='API 就绪',
+def overlay(image, fmt, message, playing, detector_status, armed, api_status=None,
             editor_state=(False, False, None), available=True, working=False, dragging=False):
     """Create the transparent status layer shown above the camera preview."""
     canvas = image.Image(
@@ -873,13 +1079,13 @@ def overlay(image, fmt, message, playing, detector_status, armed, api_status='AP
     t = DeviceTheme(image)
     canvas.draw_rect(0, 0, WIDTH, HEADER_HEIGHT, t.forest, -1)
     ready, drawing, rect = editor_state
-    title = ('绘制中 · 松手预览' if dragging else '绘制中 · 拖动选区') if drawing else ('看守中' if armed else '待机')
+    title = (tr('preview') if dragging else tr('drag')) if drawing else (tr('guardOn') if armed else tr('idle'))
     t.text(canvas,12,8,title,t.card)
-    badge = ('保存失败' if drawing and '保存失败' in message else '检查声音文件' if 'WAV files' in message else
-             '正在播放' if playing else api_status)
-    attention = working or playing or any(word in badge for word in ('重试','冷却','失败','检查'))
+    badge = (tr('saveFailed') if drawing and message == 'save_error' else tr('audioError') if message == 'wav_error' else
+             tr('playing') if playing else api_status or tr('apiReady'))
+    attention = working or playing or message in ('save_error','wav_error') or badge not in (tr('apiReady'),tr('apiIdle'))
     t.text(canvas,310,8,badge,t.warm if attention else t.leaf)
-    t.button(canvas,544,2,92,36,'设置','disabled' if dragging else 'secondary')
+    t.button(canvas,532,2,104,36,tr('settings'),'disabled' if dragging else 'secondary')
     controls = device_controls(ready,drawing,bool(rect) and not dragging,armed,working or playing,available)
     width = WIDTH//len(controls)
     for i,(label,style,_) in enumerate(controls):
@@ -921,7 +1127,7 @@ class LocalDetector:
         self.labels = []
         self.error = ""
         if not self.model_path.is_file():
-            self.error = f"模型不存在: {self.model_path}"
+            self.error = tr('modelMissing',path=self.model_path)
             return
         try:
             from maix import nn
@@ -935,7 +1141,7 @@ class LocalDetector:
             )
         except Exception as error:
             self.model = None
-            self.error = f"YOLO加载失败: {type(error).__name__}"
+            self.error = tr('modelFailed',error=type(error).__name__)
             print(f"[pet_guard] {self.error}: {error}", flush=True)
 
     def _result(self, item):
@@ -1455,8 +1661,9 @@ def draw_detections(frame, tracks, image, zone):
         # Boxes at the edge may be narrower than the center marker.
         mw, mh = min(6,w), min(5,h)
         frame.draw_rect(x+(w-mw)//2, y+h-mh, mw, mh, color, -1)
-        state = 'ZONE' if pet.present else 'OUT'
+        state = tr('zone' if pet.present else 'outside')
         label = pet.name if pet.name != 'unknown' or pet.candidate == 'unknown' else f'{pet.candidate}?'
+        if label == 'unknown': label = tr('unknown')
         text = f'#{pet.number} {label} {state} {item["score"]:.2f}'
         frame.draw_string(x, max(4, y - 24), text, color, font="pet", wrap=False)
 
@@ -1530,11 +1737,13 @@ def run():
         pressed = False
         key = load_key()
         config = None
+        # Capture before reading; a concurrent web save will force a reload.
+        loaded_revision = PROFILE_REV
         try:
             config, bounds, sounds, volume, margin, policy = identity_config()
-            message = "VLM: ready" if key else "VLM: missing key"
+            message = tr('vlmReady' if key else 'keyMissing')
         except Exception:
-            message = "Check pets.json, policy.json and prompt"
+            message = tr('checkConfig')
             bounds, sounds, volume, margin = (0, 0, 1, 1), {}, 35, 0
             policy = dict(warning_margin=0, entry_frames=3, exit_frames=3,
                           retry_seconds=.5, identity_refresh_seconds=5)
@@ -1562,9 +1771,9 @@ def run():
         network = resources.enter_context(ThreadPoolExecutor(max_workers=1))
         previous = None
         detector_status = (
-            "YOLO已加载 · 仅显示 cat/dog"
+            tr('modelLoaded')
             if detector.model is not None
-            else f"YOLO未加载 · {detector.error}"
+            else tr('modelUnavailable',error=detector.error)
         )
         next_overlay = 0.0
         print("[pet_guard] Guard OFF; zone:", zone, flush=True)
@@ -1577,6 +1786,19 @@ def run():
         try:
             while not app.need_exit():
                 now = time.monotonic()
+                if not armed and loaded_revision != PROFILE_REV:
+                    with PROFILE_LOCK:
+                        try:
+                            config, _, sounds, _, _, _ = identity_config()
+                            guard.sounds = sounds
+                            guard.reset_session()
+                            if settings_page is not None:
+                                settings_page = PetSettings(Path(__file__).resolve().parent)
+                                settings_page.notice = tr('profilesUpdated')
+                        except (OSError,ValueError,KeyError,TypeError):
+                            config = None
+                            message = tr('checkConfig')
+                        loaded_revision = PROFILE_REV
                 if now-last_health >= 10:
                     LOG.info('Heartbeat fps=%.1f tracks=%d api=%s audio=%s guard=%s health=%s',
                              frames_since_health/(now-last_health), len(guard.tracks),
@@ -1597,7 +1819,7 @@ def run():
                         stats.cue(name, kind)
                     guard.audio_finished(success, now)
                     if not success:
-                        message = 'Speaker error: check WAV files'
+                        message = 'wav_error'
                         print('[pet_guard]', message, flush=True)
                     playback = None
                 stage = 'touch'
@@ -1621,7 +1843,7 @@ def run():
                             settings_page.dirty = not hardware.call('settings display', show_settings)
                         time.sleep(.02)
                         continue
-                elif touch_start and x >= 544 and y < HEADER_HEIGHT and not editor.anchor:
+                elif touch_start and x >= 532 and y < HEADER_HEIGHT and not editor.anchor:
                     stats.stop('settings opened')
                     armed = False
                     stop.set()
@@ -1630,7 +1852,7 @@ def run():
                     editor.cancel()
                     try:
                         settings_page = PetSettings(Path(__file__).resolve().parent)
-                        settings_page.notice = '看守已停止 · 修改后自动保存'
+                        settings_page.notice = tr('autoSave')
                     except (OSError, ValueError, KeyError, TypeError):
                         print('[pet_guard] Cannot open pet settings; check config directory', flush=True)
                     previous, next_overlay = None, 0
@@ -1648,49 +1870,52 @@ def run():
                             editor.begin()
                         elif action == 'cancel':
                             editor.cancel()
-                            message = '已取消绘制'
+                            message = tr('cancelled')
                         elif action == 'confirm':
                             try:
                                 bounds = editor.save()
                                 zone, guard.approach = zone_geometry(bounds, camera_width, camera_height, margin, policy)
                                 guard.reset_session()
-                                message = '区域已保存 · 可以开始看守'
+                                message = tr('zoneSaved')
                             except (OSError, ValueError):
-                                message = '保存失败 · 请检查 config/policy.json'
+                                message = 'save_error'
                         next_overlay = 0
                     tapped = False
                 if tapped:
                     if action == 'draw':
                         editor.begin()
-                        message = '拖动矩形后点击确认 · 小区域请重画'
+                        message = tr('drawTip')
                     elif action == 'toggle':
                         if not armed:
                             if not editor.ready:
-                                message = '请先绘制并确认区域'
+                                message = tr('confirmFirst')
                                 next_overlay = 0
                                 continue
                             if playback:
-                                message = 'Wait for audio'
+                                message = tr('wait')
                                 continue
                             try:
                                 for pair in sounds.values():
                                     for path in pair:
                                         wav_pcm(path)
                             except Exception as error:
-                                message = 'Check sounds/ WAV files'
+                                message = 'wav_error'
                                 print('[pet_guard]', message, error, flush=True)
                                 hardware.call('overlay', show_ui, (message, False, detector_status, armed,
-                                              '检查声音文件', (editor.ready, False, None), True, False, False))
+                                              tr('audioError'), (editor.ready, False, None), True, False, False))
                                 continue
-                        armed = not armed
-                        if armed:
-                            stats.start()
-                        else:
-                            stats.stop('disarmed')
+                        with PROFILE_LOCK:
+                            if not armed and loaded_revision != PROFILE_REV:
+                                continue  # A web save raced this tap. Reload before arming.
+                            armed = not armed
+                            if armed:
+                                stats.start()
+                            else:
+                                stats.stop('disarmed')
                         stop.set()
                         stop = threading.Event()
                         guard.reset_session()
-                        message = 'Guard ON' if armed else 'Guard OFF'
+                        message = tr('guardOn' if armed else 'guardOff')
                         LOG.info(message)
                     next_overlay = 0
                 stage = 'camera'
@@ -1709,7 +1934,7 @@ def run():
                         stage = 'tracking'
                         visible = guard.update(detections, now, zone)
                         local_ms = (time.perf_counter() - local_start) * 1000
-                        detector_status = detector.error or f'YOLO: {len(detections)}   Tracks: {len(visible)}   Inside: {sum(p.inside for p in visible)}'
+                        detector_status = detector.error or tr('counts',boxes=len(detections),tracks=len(visible),inside=sum(p.inside for p in visible))
                         # Don't hold every visible pet's result for a missing track.
                         if request and request.done():
                             completed = request
@@ -1725,7 +1950,7 @@ def run():
                             guard.api_outcome(status, now)
                             if generation != guard.generation:
                                 LOG.info('Obsolete session response ignored')
-                                results, status = [], '旧会话结果已忽略'
+                                results, status = [], tr('oldSession')
                             # A fresh cloud sighting contradicts disappearance even
                             # when it cannot be assigned to a current YOLO track.
                             guard.observe_scene(results, sent, now)
@@ -1756,7 +1981,7 @@ def run():
                             summary = ' | '.join(row[0] for row in results)
                             if len(results) == 1:
                                 summary = results[0][1]
-                            message = status if status and status != 'No pets' else '快照: ' + (summary or status)
+                            message = status if status and status != 'No pets' else tr('snapshot',result=summary or status)
                             next_overlay = 0
                         # Queue a ready cue before encoding another animal's frame.
                         if armed:
@@ -1796,13 +2021,13 @@ def run():
                                        f'approach={[p.number for p in candidates if not p.inside]}')
                                 request = network.submit(identify, jpeg, key, config)
                                 del jpeg
-                                message = 'API 全图识别中'
+                                message = tr('identifying')
                                 LOG.info('Full frame submitted boxes=%d', len(detections))
                                 print('[pet_guard]', message, flush=True)
                             except Exception as error:
                                 LOG.error('Frame submission failed: %s', type(error).__name__)
                                 print(f'[pet_guard] Frame submission failed at {stage}: {type(error).__name__}; no request submitted', flush=True)
-                                message = '截图失败 · 请重试'
+                                message = tr('captureFailed')
                             next_overlay = 0
                         if not editor.drawing:
                             stage = 'drawing'
@@ -1811,7 +2036,7 @@ def run():
                         guard.absence.clear()
                         guard.zone_clear_since = None
                         guard.zone_clear_frames = 0
-                        detector_status = f'Frame error: {type(error).__name__}'
+                        detector_status = tr('frameError',error=type(error).__name__)
                         if now - last_error >= 2:
                             LOG.warning('Frame failure stage=%s location=%s', stage, error_location(error))
                             print('[pet_guard]', detector_status, flush=True)
@@ -1826,19 +2051,19 @@ def run():
                     if not stalled and now - last_frame > 2:
                         stalled = True
                         LOG.warning('No camera frames for 2s')
-                        detector_status = 'Camera: no frames'
+                        detector_status = tr('noFrames')
                     time.sleep(0.005)
                 if now >= next_overlay:
-                    label = 'API 就绪' if armed else 'API 待机'
+                    label = tr('apiReady') if armed else tr('apiIdle')
                     if request:
-                        label = f'API 识别 {int(now-submitted)}s'
+                        label = tr('apiWorking', s=int(now-submitted))
                     elif armed and now < guard.scene_retry:
-                        label = f'API重试 {int(guard.scene_retry-now)+1}s'
+                        label = tr('apiRetry', s=int(guard.scene_retry-now)+1)
                     elif armed and now < guard.request_deadline(now) and guard.due_tracks(guard.last_visible, now):
-                        label = f'API冷却 {int(guard.request_deadline(now)-now)+1}s'
+                        label = tr('apiCooldown', s=int(guard.request_deadline(now)-now)+1)
                     # Cache only visible overlay inputs, not changing detection counts or
                     # VLM details which are logged/drawn separately on the preview.
-                    ui_message = message if '保存失败' in message or 'WAV files' in message else ''
+                    ui_message = message if message in ('save_error','wav_error') else ''
                     state = (ui_message, playback is not None, '', armed, label,
                              (editor.ready, editor.drawing, editor.rect), bool(config and key and detector.model is not None),
                              request is not None, bool(editor.anchor))

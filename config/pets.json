@@ -2,6 +2,7 @@
   "pets": [
     {
       "name": "mooncake",
+      "avatar": "mooncake.jpg",
       "allowed": true,
       "enter_wav": "mooncake_no.wav",
       "exit_wav": "mooncake_good.wav",
@@ -16,6 +17,7 @@
     },
     {
       "name": "gougou",
+      "avatar": "gougou.jpg",
       "allowed": false,
       "enter_wav": "gougou_no.wav",
       "exit_wav": "gougou_good.wav",
@@ -31,6 +33,7 @@
     },
     {
       "name": "maomao",
+      "avatar": "maomao.jpg",
       "allowed": false,
       "enter_wav": "maomao_no.wav",
       "exit_wav": "maomao_good.wav",

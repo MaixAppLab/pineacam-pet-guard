@@ -4,6 +4,8 @@ import unittest
 import json
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
+import main
 from urllib.parse import urlsplit
 
 from main import lan_page
@@ -11,6 +13,46 @@ from guard_stats import Statistics
 
 
 class LanPageTests(unittest.TestCase):
+    def test_settings_crud_defaults_uploads_and_conflicts(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(main,'DATA',Path(d)/'data'):
+            root=Path(d)/'app'; (root/'config').mkdir(parents=True); (root/'sounds').mkdir()
+            wav=(Path(main.__file__).parent/'sounds/unauthorized_entry.wav').read_bytes()
+            for name in ('unauthorized_entry.wav','approved_exit.wav'): (root/'sounds'/name).write_bytes(wav)
+            dog=dict(name='Dog',species='dog',size='small',colors=['tan'],allowed=True,description='Tan coat')
+            (root/'config/pets.json').write_text(json.dumps({'pets':[dog]})); stats=Statistics(Path(d)/'journal')
+            with lan_page('127.0.0.1',0,stats,root) as url:
+                def call(route,body=None,kind=None):
+                    c=http.client.HTTPConnection('127.0.0.1',urlsplit(url).port,timeout=2)
+                    try:
+                        headers={'Origin':url.rstrip('/'),'Content-Type':'application/json'}
+                        if kind: headers.update({'X-Pet-Media':kind,'Content-Type':'application/octet-stream'})
+                        c.request('GET' if body is None else 'POST',route,body if kind or body is None else json.dumps(body),headers)
+                        r=c.getresponse(); return r.status,r.read()
+                    finally: c.close()
+                self.assertEqual(call('/settings')[0],200)
+                payload=json.loads(call('/api/pets')[1]);rev=payload['revision']
+                cat=dict(dog,name='Cat',species='cat'); post=lambda rows,version:call('/api/pets',{'pets':rows,'revision':version})
+                self.assertEqual(post([dict(dog,description='   ')],rev)[0],400)
+                self.assertEqual(post([dog,dog],rev)[0],400)
+                self.assertEqual(call('/api/media',b'broken','wav')[0],400)
+                status,raw=call('/api/media',wav,'wav'); self.assertEqual(status,200);cat['enter_wav']=json.loads(raw)['filename']
+                status,raw=call('/api/media',b'\x89PNG\r\n\x1a\nexample','avatar');self.assertEqual(status,200);cat['avatar']=json.loads(raw)['filename']
+                self.assertEqual(post([dog,cat],rev)[0],200);self.assertEqual(post([dog],rev)[0],409)
+                current=json.loads(call('/api/pets')[1]);self.assertEqual(current['pets'][1]['exit_wav'],'approved_exit.wav')
+                address=json.loads(call('/api/stats')[1])['profiles']['Cat']['avatar'];self.assertEqual(call(address)[0],200)
+                page=main.PetSettings(root);page.set_allowed(False,{})
+                current=json.loads(call('/api/pets')[1]);self.assertFalse(current['pets'][0]['allowed'])
+                self.assertFalse(json.loads(call('/api/guard-state')[1])['armed'])
+                stats.start()
+                self.assertTrue(json.loads(call('/api/guard-state')[1])['armed'])
+                self.assertEqual(post([cat],current['revision'])[0],409)
+                self.assertEqual(call('/api/media',wav,'wav')[0],409)
+                self.assertEqual(json.loads(call('/api/pets')[1])['revision'],current['revision'])
+                stats.stop('test')
+                self.assertFalse(json.loads(call('/api/guard-state')[1])['armed'])
+                self.assertEqual(post([dict(cat,description='Updated')],current['revision'])[0],200)
+                self.assertEqual(list(json.loads(call('/api/stats')[1])['profiles']),['Cat'])
+            self.assertEqual(main.web_profiles(root)[0][0]['description'],'Updated')
     def test_avatar_allowlist_and_summary(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d); (root/'config').mkdir(); folder=root/'pet_images'; folder.mkdir()
@@ -46,7 +88,7 @@ class LanPageTests(unittest.TestCase):
                     self.assertEqual(response.status,expected)
                     body = response.read()
                     if method == 'GET' and path == '/':
-                        self.assertIn(b'Guard statistics',body)
+                        self.assertIn(main.tr('statistics').encode(),body)
                         self.assertEqual(response.getheader('Cache-Control'),'no-store')
                     if method == 'HEAD':
                         self.assertEqual(body,b'')
