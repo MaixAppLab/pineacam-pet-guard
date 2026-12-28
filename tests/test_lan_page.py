@@ -5,18 +5,18 @@ import json
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
-import main
+from petguard import i18n, paths, profiles, ui
 from urllib.parse import urlsplit
 
-from main import lan_page
-from guard_stats import Statistics
+from petguard.server import lan_page
+from petguard.statistics import Statistics
 
 
 class LanPageTests(unittest.TestCase):
     def test_settings_crud_defaults_uploads_and_conflicts(self):
-        with tempfile.TemporaryDirectory() as d, patch.object(main,'DATA',Path(d)/'data'):
+        with tempfile.TemporaryDirectory() as d, patch.object(paths, 'DATA',Path(d)/'data'):
             root=Path(d)/'app'; (root/'config').mkdir(parents=True); (root/'sounds').mkdir()
-            wav=(Path(main.__file__).parent/'sounds/unauthorized_entry.wav').read_bytes()
+            wav=(Path(__file__).resolve().parents[1]/'sounds/unauthorized_entry.wav').read_bytes()
             for name in ('unauthorized_entry.wav','approved_exit.wav'): (root/'sounds'/name).write_bytes(wav)
             dog=dict(name='Dog',species='dog',size='small',colors=['tan'],allowed=True,description='Tan coat')
             (root/'config/pets.json').write_text(json.dumps({'pets':[dog]})); stats=Statistics(Path(d)/'journal')
@@ -40,7 +40,7 @@ class LanPageTests(unittest.TestCase):
                 self.assertEqual(post([dog,cat],rev)[0],200);self.assertEqual(post([dog],rev)[0],409)
                 current=json.loads(call('/api/pets')[1]);self.assertEqual(current['pets'][1]['exit_wav'],'approved_exit.wav')
                 address=json.loads(call('/api/stats')[1])['profiles']['Cat']['avatar'];self.assertEqual(call(address)[0],200)
-                page=main.PetSettings(root);page.set_allowed(False,{})
+                page=ui.PetSettings(root);page.set_allowed(False,{})
                 current=json.loads(call('/api/pets')[1]);self.assertFalse(current['pets'][0]['allowed'])
                 self.assertFalse(json.loads(call('/api/guard-state')[1])['armed'])
                 stats.start()
@@ -52,7 +52,7 @@ class LanPageTests(unittest.TestCase):
                 self.assertFalse(json.loads(call('/api/guard-state')[1])['armed'])
                 self.assertEqual(post([dict(cat,description='Updated')],current['revision'])[0],200)
                 self.assertEqual(list(json.loads(call('/api/stats')[1])['profiles']),['Cat'])
-            self.assertEqual(main.web_profiles(root)[0][0]['description'],'Updated')
+            self.assertEqual(profiles.web_profiles(root)[0][0]['description'],'Updated')
     def test_avatar_allowlist_and_summary(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d); (root/'config').mkdir(); folder=root/'pet_images'; folder.mkdir()
@@ -88,7 +88,7 @@ class LanPageTests(unittest.TestCase):
                     self.assertEqual(response.status,expected)
                     body = response.read()
                     if method == 'GET' and path == '/':
-                        self.assertIn(main.tr('statistics').encode(),body)
+                        self.assertIn(i18n.tr('statistics').encode(),body)
                         self.assertEqual(response.getheader('Cache-Control'),'no-store')
                     if method == 'HEAD':
                         self.assertEqual(body,b'')

@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from guard_stats import Statistics
+from petguard.statistics import Statistics
 
 
 class Pet:

@@ -5,12 +5,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import main
+from petguard import i18n, profiles, ui
 
 
 class LanguageTests(unittest.TestCase):
     def test_catalog_and_rendered_pages(self):
-        root = Path(main.__file__).parent
+        root = Path(__file__).resolve().parents[1]
         source = (root/'web/index.html').read_text()
         catalog = json.loads((root/'config/i18n.json').read_text())
         self.assertEqual(set(catalog), {'zh','en'})
@@ -27,16 +27,16 @@ class LanguageTests(unittest.TestCase):
             (cfg/'i18n.json').write_text(json.dumps(catalog))
             for value, expected in [(None,'zh'),('fr','zh'),('en','en'),('zh','zh')]:
                 (cfg/'policy.json').write_text(json.dumps({'language':value}))
-                lang,strings = main.load_language(Path(tmp))
+                lang,strings = i18n.load_language(Path(tmp))
                 self.assertEqual(lang,expected)
                 self.assertEqual(strings,catalog[expected])
-                with patch.multiple(main, LANGUAGE=lang, STRINGS=strings):
-                    page = main.localized_page(source).decode()
+                with patch.multiple(i18n, LANGUAGE=lang, STRINGS=strings):
+                    page = i18n.localized_page(source).decode()
                     self.assertIn(f'lang="{expected}"',page)
                     self.assertIn(f'<h1>{strings["statistics"]}</h1>',page)
                     self.assertNotIn('Changes are saved on this camera.',page)
                     self.assertNotIn('@@STRINGS@@',page)
                     self.assertNotRegex(page,r'{{\w+}}')
-                    self.assertEqual(main.device_controls(True,False,False,False,False,True)[1][0],strings['start'])
-                    with self.assertRaisesRegex(main.ProfileError,strings['badCount']):
-                        main.validate_profiles([],root)
+                    self.assertEqual(ui.device_controls(True,False,False,False,False,True)[1][0],strings['start'])
+                    with self.assertRaisesRegex(profiles.ProfileError,strings['badCount']):
+                        profiles.validate_profiles([],root)
