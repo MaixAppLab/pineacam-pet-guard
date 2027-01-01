@@ -11,6 +11,7 @@ import wave
 from . import paths
 from .audio import wav_pcm
 from .i18n import tr
+from .traits import editor_profile
 
 
 PROFILE_LOCK = threading.RLock()
@@ -60,7 +61,7 @@ class ProfileError(ValueError):
 def web_profiles(root):
     pets = effective_pets(profile_path(root),paths.DATA/'permissions.json')
     rev = hashlib.sha256(json.dumps(pets,sort_keys=True).encode()).hexdigest()
-    return pets, rev
+    return [editor_profile(pet) for pet in pets], rev
 
 
 def media_choices(root):
@@ -126,6 +127,7 @@ def validate_profiles(rows,root):
         colors = row.get('colors')
         if not isinstance(colors,list) or not 1<=len(colors)<=12 or any(not isinstance(c,str) or not c.strip() or len(c)>40 for c in colors):
             raise ProfileError(tr('badColors'))
+        row = editor_profile(row)
         if row.get('species') not in ('dog','cat') or row.get('size') not in ('small','medium','large') or type(row.get('allowed')) is not bool:
             raise ProfileError(tr('badChoice'))
         pet = dict(name=name,species=row['species'],size=row['size'],colors=[c.strip() for c in colors],

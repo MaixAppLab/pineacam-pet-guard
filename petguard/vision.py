@@ -5,11 +5,14 @@ from math import isfinite
 import base64
 import http.client
 import json
+import socket
 import ssl
 import time
 
-from .diagnostics import timing
-from .paths import MIN_SCORE, SINGLE_PET_CONFIDENCE, VLM
+from .diagnostics import LOG, timing
+from .network import MAP_RESOLVER
+from .paths import MIN_IDENTITY_CONFIDENCE, MIN_SCORE, SINGLE_PET_CONFIDENCE, VLM
+from .traits import species_id
 
 
 def snapshot(frame):
@@ -44,14 +47,19 @@ def parse_identity(text, names):
 
 
 def parse_pet(data, names):
-    species, name, score = data['species'], data['name'], data['confidence']
+    species, name, score = species_id(data['species']), data['name'], data['confidence']
     if species not in ("cat", "dog", "unknown") or (name != "unknown" and names.get(name) != species):
         raise ValueError("Invalid identity")
     if type(score) not in (int, float) or not 0 <= score <= 1:
         raise ValueError("Invalid score")
-    if score < 0.8:
-        name = "unknown"
-    return name, f"{species} / {name} ({score:.0%})"
+    # Preserve the validated model choice for diagnostics only. Matching and
+    # guard decisions still receive the filtered name, never the detail string.
+    detail = f'species={species} model_name={name!r} confidence={score:.2%}'
+    if name == 'unknown':
+        return name, detail + ' model abstained'
+    if score < MIN_IDENTITY_CONFIDENCE:
+        return 'unknown', detail + f' filtered to unknown (<{MIN_IDENTITY_CONFIDENCE:.0%})'
+    return name, detail + ' passed confidence filter'
 
 
 def retry_after_seconds(value):
@@ -96,7 +104,14 @@ def identify(jpeg, key, config):
         conn = http.client.HTTPSConnection("api.modelbest.cn", timeout=min(4, remaining()), context=tls_context())
         try:
             prepared = time.perf_counter()
-            conn.connect()
+            # CPython's per-connection socket factory, not a global DNS override.
+            if hasattr(conn, '_create_connection'):
+                conn._create_connection = MAP_RESOLVER.connect
+            try:
+                conn.connect()
+            except OSError:
+                MAP_RESOLVER.cached = None
+                raise
             connected = time.perf_counter()
             conn.sock.settimeout(remaining())
             phase = 'send'
@@ -127,12 +142,23 @@ def identify(jpeg, key, config):
                     return result
         finally:
             conn.close()
-    except TimeoutError:
-        status = f'Timeout ({phase})'
-    except ssl.SSLError:
-        status = "TLS error"
-    except (OSError, http.client.HTTPException):
-        status = "Network error"
+    except (OSError, http.client.HTTPException) as error:
+        # Only pre-upload network failures qualify for quicker recovery.
+        if isinstance(error, socket.gaierror):
+            status = 'DNS error'
+        elif isinstance(error, TimeoutError):
+            status = f'Timeout ({phase})'
+        elif isinstance(error, ssl.SSLError):
+            status = 'TLS error'
+        elif phase == 'connect':
+            status = 'Connection error'
+        else:
+            status = 'Network error'
+        code = getattr(error, 'errno', None)
+        LOG.warning('MAP failure phase=%s type=%s errno=%s elapsed=%.3fs',
+                    'dns' if isinstance(error, socket.gaierror) else phase,
+                    type(error).__name__, code if isinstance(code, int) else '-',
+                    time.perf_counter() - start_time)
     except Exception:
         status = "Invalid response"
     return [], status

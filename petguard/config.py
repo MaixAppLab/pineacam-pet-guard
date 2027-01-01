@@ -4,12 +4,34 @@ import json
 import os
 
 from . import paths
-from .paths import SINGLE_PET_CONFIDENCE, TARGETS
+from .paths import MIN_IDENTITY_CONFIDENCE, SINGLE_PET_CONFIDENCE, TARGETS
 from .profiles import cue_paths, effective_pets, profile_path
-from .zones import configured_zone
+from .traits import species_id, size_id
+
+
+def display_mode(root):
+    """Installed apps always use hardware layers, even with a development policy."""
+    if root.is_relative_to('/maixapp/apps'):
+        return 'prod'
+    try:
+        data = json.loads((root / 'config/policy.json').read_text(encoding='utf-8'))
+        mode = data.get('display_mode', 'dev')
+    except (OSError, ValueError, AttributeError):
+        return 'dev'
+    if mode not in ('dev', 'prod'):
+        print('[pet_guard] Invalid display_mode; using dev', flush=True)
+        return 'dev'
+    return mode
+
+
+KEY_REV = 0  # Web updates are serialized with Guard activation by PROFILE_LOCK.
 
 
 def load_key():
+    return key_info()[0]
+
+
+def key_info():
     """Load local key/value settings without logging or transmitting secrets.
 
     This intentionally avoids a third-party dotenv dependency. Existing
@@ -19,13 +41,13 @@ def load_key():
     """
     key = os.getenv("PET_GUARD_API_KEY", "").strip()
     if key:
-        return key
+        return key, True
     candidates = (
         Path(os.getenv("PET_GUARD_ENV_FILE", "")) if os.getenv("PET_GUARD_ENV_FILE") else None,
         paths.DATA / ".env",
         paths.ROOT / ".env",
     )
-    for path in candidates:
+    for index, path in enumerate(candidates):
         if path is None or not path.is_file():
             continue
         try:
@@ -36,30 +58,35 @@ def load_key():
                 name, value = line.split("=", 1)
                 name, value = name.strip(), value.strip()
                 if name == "PET_GUARD_API_KEY" and value.strip("\"'"):
-                    return value.strip("\"'")
+                    return value.strip("\"'"), index == 0 and path != paths.DATA / '.env'
         except (OSError, UnicodeError):
             # A missing/unreadable optional env file must not stop the camera
             # smoke test. The API layer will report a missing key later.
             continue
-    return ""
+    return "", False
 
 
-def identity_config():
-    root = paths.ROOT
-    config_root = root / 'config'
+class InvalidProfiles(ValueError):
+    """A profile or permission file, rather than the global policy, failed."""
+
+
+def _identity_profiles(root):
+    try:
+        return _read_profiles(root)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise InvalidProfiles('Invalid pet profiles') from error
+
+
+def _read_profiles(root):
     pet_file = profile_path(root)
     pets = effective_pets(pet_file, paths.DATA / 'permissions.json')
     print(f'[pet_guard] Pet profiles: {pet_file.resolve()}', flush=True)
-    settings = json.loads((config_root / 'policy.json').read_text(encoding='utf-8'))
-    zone = configured_zone(settings)
-    volume = settings.get('volume', 35)
-    if type(volume) is not int or not 0 <= volume <= 100:
-        raise ValueError('Invalid volume')
     sounds = {}
-    template = (root / "prompts/pet_identity.txt").read_text(encoding="utf-8")
     names = {}
     for pet in pets:
-        name, species = pet["name"], pet["species"]
+        name, species = pet["name"], species_id(pet["species"])
+        if size_id(pet['size']) not in ('small', 'medium', 'large'):
+            raise ValueError('Invalid pet size')
         if not name or name in names or name == "unknown" or species not in TARGETS:
             raise ValueError("Invalid pet")
         names[name] = species
@@ -67,9 +94,22 @@ def identity_config():
             raise ValueError('allowed must be boolean')
         if not pet['allowed']:
             sounds[name] = cue_paths(root, pet)
-    if not names or template.count("{{PETS_JSON}}") != 1 or 'center_1000' not in template:
-        raise ValueError("Invalid configuration")
+    if not names:
+        raise ValueError('No profiles')
     profiles = [{k: pet[k] for k in ('name', 'species', 'colors', 'size', 'description')} for pet in pets]
+    return profiles, names, sounds
+
+
+def identity_config():
+    root = paths.ROOT
+    profiles, names, sounds = _identity_profiles(root)
+    settings = json.loads((root / 'config/policy.json').read_text(encoding='utf-8'))
+    volume = settings.get('volume', 35)
+    if type(volume) is not int or not 0 <= volume <= 100:
+        raise ValueError('Invalid volume')
+    template = (root / "prompts/pet_identity.txt").read_text(encoding="utf-8")
+    if template.count("{{PETS_JSON}}") != 1 or 'center_1000' not in template:
+        raise ValueError("Invalid configuration")
     prompt = template.replace("{{PETS_JSON}}", json.dumps(profiles, ensure_ascii=False))
     margin = settings.get('approach_margin', 0.20)
     if type(margin) not in (int, float) or not 0 <= margin <= 1:
@@ -85,10 +125,11 @@ def identity_config():
         limit = {'warning_margin': (0,.2), 'retry_seconds': (.25,60),
                  'identity_refresh_seconds': (1,60), 'disappearance_seconds': (1,30),
                  'disappearance_frames': (2,120), 'min_request_interval_seconds': (.5,120),
-                 'max_requests_per_minute': (1,120), 'single_pet_confidence': (.80,1)}.get(field, (1,10))
+                 'max_requests_per_minute': (1,120), 'single_pet_confidence': (MIN_IDENTITY_CONFIDENCE,1)}.get(field, (1,10))
         if type(value) not in (int, float) or not limit[0] <= value <= limit[1]:
             raise ValueError('Invalid policy setting')
         if (field.endswith('_frames') or field == 'max_requests_per_minute') and type(value) is not int:
             raise ValueError('Expected integer frames')
         defaults[field] = value
-    return (prompt, names), zone, sounds, volume, margin, defaults
+    # Keep the existing result shape, but never restore a legacy policy zone.
+    return (prompt, names), None, sounds, volume, margin, defaults

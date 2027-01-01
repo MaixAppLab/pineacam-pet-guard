@@ -29,6 +29,8 @@ class Statistics:
                 self.tail_checked = True
                 f.write((json.dumps(row, ensure_ascii=False)+'\n').encode())
                 f.flush()
+                if kind == 'stop':
+                    os.fsync(f.fileno())
             self.error = False
         except OSError:
             if not self.error:

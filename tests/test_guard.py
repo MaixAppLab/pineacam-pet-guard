@@ -401,8 +401,7 @@ class GuardTests(unittest.TestCase):
     def test_assets(self):
         (prompt, names), zone, sounds, volume, margin, policy = config.identity_config()
         self.assertEqual(len(names), 3)
-        settings = json.loads((paths.ROOT/'config/policy.json').read_text())
-        self.assertEqual(zone, zones.configured_zone(settings))
+        self.assertIsNone(zone)
         self.assertNotIn('allowed', prompt)
         self.assertNotIn('enter_wav', prompt)
         for pair in sounds.values():
@@ -474,10 +473,45 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(vision.match_scene(results, [box(100),box(110)], 640, 480), {0:'unknown',1:'unknown'})
         self.assertRaises(ValueError, vision.parse_identity, raw, {'a':'cat'})
 
+    def test_model_choice_and_confidence_filter_are_distinct(self):
+        for name, score, expected, reason in [
+                ('unknown', .7, 'unknown', 'model abstained'),
+                ('狗狗', .6999, 'unknown', 'filtered to unknown'),
+                ('狗狗', .7, '狗狗', 'passed confidence filter'),
+                ('狗狗', .75, '狗狗', 'passed confidence filter'),
+                ('狗狗', .8, '狗狗', 'passed confidence filter')]:
+            with self.subTest(name=name, score=score):
+                result, detail = vision.parse_pet(dict(name=name, species='狗', confidence=score), {'狗狗':'dog'})
+                self.assertEqual(result, expected)
+                self.assertIn(f'model_name={name!r}', detail)
+                self.assertIn(reason, detail)
+
+    def test_identity_diagnostics_during_track_gap_and_loss(self):
+        from petguard.observations import Observation
+        p, = self.frames(box(180))
+        config = ('private prompt', {'a':'dog'})
+        for gap, state, decision in [(0,'visible','candidate 1/2'), (1,'retained','uncertain'),
+                                     (12,'lost','snapshot only')]:
+            score = .8 if gap == 0 else .69
+            raw = dict(name='a', species='dog', confidence=score, center_1000=[344,292])
+            future = Future()
+            future.set_result(vision.parse_identity(json.dumps({'pets':[raw]}), config[1]))
+            obs = Observation(future, self.guard.generation, self.now, (p.box,), ((p,p.visit,0),))
+            if gap:
+                self.frames(count=gap)
+            with self.assertLogs('pet_guard', level='INFO') as logs, patch('builtins.print') as output:
+                obs.apply(self.guard, self.now, self.visible, [q.box for q in self.visible], config, 640, 480, .9)
+            for text in (' '.join(logs.output), str(output.call_args_list)):
+                self.assertIn("model_name='a'", text)
+                self.assertIn('now='+state, text)
+                self.assertIn(decision, text)
+                self.assertNotIn('private prompt', text)
+            self.assertIsNone(self.cue())
+
     def test_single_strong_track_and_timeout_case(self):
         p, = self.frames(box(180))
         profiles = {'a':'dog'}
-        row = ('a','dog / a (90%)',[344,292],.90)
+        row = ('a','dog / a (70%)',[344,292],.70)
         strong = vision.strong_single_match([row],[p.box],profiles,640,480)
         self.assertTrue(strong)
         self.assertTrue(self.guard.accept(p,p.visit,self.now,self.now,'a',True,strong_single=strong))
@@ -485,7 +519,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.cue(), ('a','no'))
         self.assertFalse(vision.strong_single_match([row],[p.box,box(350)],profiles,640,480))
         self.assertFalse(vision.strong_single_match([row],[p.box],{'a':'cat'},640,480))
-        self.assertFalse(vision.strong_single_match([(*row[:3],.89)],[p.box],profiles,640,480))
+        self.assertFalse(vision.strong_single_match([(*row[:3],.6999)],[p.box],profiles,640,480))
         self.assertFalse(vision.strong_single_match([row],[p.box],profiles,640,480,threshold=.95))
 
     def test_single_result_after_gap_remains_candidate(self):
@@ -549,7 +583,7 @@ class GuardTests(unittest.TestCase):
 
     def test_zone_draw_uses_expanded_camera_area(self):
         with tempfile.TemporaryDirectory() as folder:
-            editor = zones.ZoneEditor(Path(folder)/'policy.json')
+            editor = zones.ZoneEditor()
             editor.begin()
             editor.touch(0,0,False)
             editor.touch(5,45,True)
@@ -574,8 +608,31 @@ class GuardTests(unittest.TestCase):
             runtime.run()
             api.assert_not_called()
 
+    def test_display_mode_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'config').mkdir()
+            policy = root/'config/policy.json'
+            self.assertEqual(config.display_mode(root), 'dev')
+            for mode, expected in [('dev','dev'), ('prod','prod'), ('invalid','dev')]:
+                policy.write_text(json.dumps({'display_mode':mode}))
+                self.assertEqual(config.display_mode(root), expected)
+            with patch.object(Path, 'read_text', return_value='{"display_mode":"dev"}'):
+                self.assertEqual(config.display_mode(Path('/maixapp/apps/pet_guard')), 'prod')
+
+    def test_maixvision_composites_every_frame(self):
+        with patch.object(runtime, 'display_mode', return_value='dev'):
+            self._guard_loop(True)
+
     def test_guard_loop(self):
+        with patch.object(runtime, 'display_mode', return_value='prod'):
+            self._guard_loop(False)
+
+    def _guard_loop(self, composite):
         hw = MagicMock()
+        frame = hw.camera.Camera.return_value.read.return_value
+        frame.format.return_value = hw.image.Format.FMT_RGB888
+        submitted = []
         screen = hw.display.Display.return_value
         screen.width.return_value, screen.height.return_value = 640, 480
         hw.app.need_exit.side_effect = [False] * 28 + [True]
@@ -608,18 +665,31 @@ class GuardTests(unittest.TestCase):
             editor.return_value.bounds = [.25,.35,.75,.82]
             clock.monotonic.side_effect = [i * .4 for i in range(30)]
             clock.perf_counter.return_value = 0.0
-            crop.return_value = b'full'
+            def capture(img):
+                submitted.append('snapshot')
+                return b'full'
+            crop.side_effect = capture
+            screen.show.side_effect = lambda img, fit: submitted.append('display')
+            frame.draw_string.side_effect = lambda x,y,text,*args,**kwargs: submitted.append('controls') if text == ui.tr('settings') else None
             api.return_value = ([('cat-1','ok',[610,290]), ('dog-1','ok',[312,290])], '')
             runtime.run()
             self.assertGreaterEqual(api.call_count, 2)  # Periodic refresh remains active.
             self.assertEqual([c.args[1].name for c in audio.call_args_list], ['unauthorized_entry.wav', 'approved_exit.wav'])
             self.assertEqual(screen.show.call_count, 28)
+            if composite:
+                screen.add_channel.assert_not_called()
+                self.assertEqual(submitted.count('controls'),28)
+                for i,event in enumerate(submitted):
+                    if event == 'display': self.assertEqual(submitted[i-1],'controls')
+                    if event == 'snapshot': self.assertEqual(submitted[i+1],'controls')
+            else:
+                screen.add_channel.assert_called_once()
 
     def test_zone_drag_save_cancel_and_invalid(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'policy.json'
             path.write_text(json.dumps({'zone_defined':False, 'volume':35}))
-            editor = zones.ZoneEditor(path)
+            editor = zones.ZoneEditor()
             self.assertFalse(editor.ready)
             editor.begin()
             editor.touch(100,200,False)
@@ -629,14 +699,13 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(editor.rect, (100,180,500,390))
             original = path.read_text()
             with patch.object(profiles.os, 'replace', side_effect=OSError('read only')):
-                self.assertRaises(OSError, editor.save)
+                saved = editor.save()
             self.assertEqual(path.read_text(), original)
-            self.assertTrue(editor.drawing)
-            saved = editor.save()
+            self.assertEqual(saved, [100/640,180/480,500/640,390/480])
             self.assertTrue(editor.ready)
             self.assertFalse(editor.drawing)
             self.assertEqual(json.loads(path.read_text())['volume'], 35)
-            self.assertEqual(zones.ZoneEditor(path).bounds, saved)
+            self.assertIsNone(zones.ZoneEditor().bounds)
 
             editor.begin()
             editor.touch(100,200,False)
@@ -646,7 +715,8 @@ class GuardTests(unittest.TestCase):
             self.assertRaises(ValueError, editor.save)
             editor.cancel()
             self.assertEqual(editor.bounds, saved)
-            self.assertEqual(zones.ZoneEditor(path).bounds, saved)
+            self.assertTrue(editor.ready)
+            self.assertFalse(zones.ZoneEditor().ready)
 
     def test_drawn_zone_scales_to_model_frame(self):
         zone, approach = zones.zone_geometry([.25,.5,.75,.8], 320, 240, .2, {'warning_margin':0})
@@ -654,14 +724,19 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(approach, (16,72,304,240))
 
     def test_optional_zone_and_legacy_saved_bounds(self):
-        old = [.25,.35,.75,.82]
-        self.assertIsNone(zones.configured_zone({}))
-        self.assertIsNone(zones.configured_zone({'zone':old,'zone_defined':False}))
-        self.assertEqual(zones.configured_zone({'zone':old,'zone_defined':True}),old)
+        original = Path.read_text
+        for old in ([.25,.35,.75,.82], [0,0,0,1]):
+            def read(path, *args, **kwargs):
+                if path.name == 'policy.json':
+                    return json.dumps({'zone_defined':True, 'zone':old, 'volume':42})
+                return original(path, *args, **kwargs)
+            with patch.object(Path,'read_text',read):
+                _, bounds, _, volume, _, _ = config.identity_config()
+                self.assertIsNone(bounds)
+                self.assertEqual(volume,42)
+                self.assertFalse(zones.ZoneEditor().ready)
         self.assertEqual(zones.zone_geometry(None,640,480,.2,{}),(None,None))
         self.assertFalse(zones.touches_zone(box(180),None,8))
-        with self.assertRaises(ValueError):
-            zones.configured_zone({'zone_defined':True,'zone':[0,0,0,1]})
 
     def test_zone_inside_large_pet_box_warns(self):
         zone = (200,200,240,240)
@@ -739,10 +814,61 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(self.guard.accept(p,p.visit,sent,self.now,'a',True))
         self.assertEqual(self.cue(),('a','no'))
 
+    def test_connect_timeouts_then_chinese_identity_recovery(self):
+        from petguard.observations import Observation
+
+        name = '狗狗'
+        self.guard.sounds = {name: ['no', 'good']}
+        cfg = ('小型长毛犬', {name: 'dog'})
+        reply = dict(name=name, species='狗', confidence=.96, center_1000=[344,292])
+        conn = MagicMock()
+        conn.connect.side_effect = [TimeoutError()] * 4 + [None]
+        response = conn.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        content = json.dumps({'pets': [reply]}, ensure_ascii=False)
+        response.read.return_value = json.dumps({'choices': [{'message': {'content': content}}]}).encode()
+        with patch.object(vision.http.client, 'HTTPSConnection', return_value=conn), \
+                patch.object(vision, 'tls_context'):
+            for elapsed, delay in [(4.416,2), (4.217,4), (15.605,8), (4.599,10), (1,0)]:
+                pet, = self.frames(box(180))
+                self.assertTrue(self.guard.begin_request(self.now))
+                future = Future()
+                future.set_result(vision.identify(b'jpeg', 'dummy', cfg))
+                obs = Observation(future, self.guard.generation, self.now, (pet.box,), ((pet,pet.visit,0),))
+                self.frames(box(180), count=round(elapsed*10))
+                obs.apply(self.guard, self.now, self.visible, [pet.box], cfg, 640, 480, .9)
+                if delay:
+                    conn.request.assert_not_called()
+                    self.assertIsNone(self.cue())
+                    self.assertEqual(self.guard.scene_retry, self.now + delay)
+                    self.frames(box(180), count=delay*10)
+        self.assertEqual(conn.close.call_count, 5)
+        conn.request.assert_called_once()
+        self.assertEqual(self.guard.scene_failures, 0)
+        self.assertEqual(self.cue(), (name, 'no'))
+
+    def test_network_failure_log_is_scoped_and_redacted(self):
+        import socket
+        for method, failure, phase in [('connect', socket.gaierror(-2, 'private'), 'dns'),
+                                       ('request', ConnectionResetError(104, 'private'), 'send'),
+                                       ('getresponse', TimeoutError('private'), 'response')]:
+            conn = MagicMock()
+            getattr(conn, method).side_effect = failure
+            with self.subTest(phase=phase), self.assertLogs('pet_guard', level='WARNING') as logs, \
+                    patch.object(vision.http.client, 'HTTPSConnection', return_value=conn), \
+                    patch.object(vision, 'tls_context'):
+                results, status = vision.identify(b'jpeg', 'private-key', ('private prompt', {}))
+            self.assertFalse(results)
+            self.assertEqual(status, {'response': 'Timeout (response)', 'send': 'Network error',
+                                      'dns': 'DNS error'}[phase])
+            self.assertIn(f'phase={phase} type={type(failure).__name__}', logs.output[0])
+            self.assertNotIn('private', str(logs.output))
+            conn.close.assert_called_once()
+
     def test_slow_connect_discards_frame_before_send(self):
         conn = MagicMock()
         with patch.object(vision.http.client,'HTTPSConnection',return_value=conn), \
-                patch.object(vision, 'tls_context'), patch.object(vision.time,'perf_counter',side_effect=[0,0,0,14,14]):
+                patch.object(vision, 'tls_context'), patch.object(vision.time,'perf_counter',side_effect=[0,0,0,14,14,14]):
             self.assertEqual(vision.identify(b'jpeg','dummy',('prompt',{})),([], 'Timeout (connect)'))
         conn.request.assert_not_called()
         conn.close.assert_called_once()
@@ -825,10 +951,19 @@ class GuardTests(unittest.TestCase):
                 patch.object(ui.DeviceTheme,'panel',autospec=True) as panels:
             ui.overlay(img,'fmt','',False,'',False,'API 待机')
             panels.assert_not_called()  # No separate badge behind the status.
-            self.assertEqual(buttons.call_args_list[0].args[-2],'设置')
+            self.assertEqual(buttons.call_args_list[0].args[-2],ui.tr('exit'))
+            self.assertEqual(buttons.call_args_list[1].args[-2],'设置')
             labels = [call.args[2] for call in img.Image.return_value.draw_string.call_args_list]
             self.assertIn('API 待机', labels)
             self.assertNotIn('PG', labels)
+
+    def test_guarding_only_shows_stop_on_right(self):
+        for busy in (False, True):
+            with self.subTest(busy=busy), patch.object(ui.DeviceTheme, 'button', autospec=True) as painted:
+                ui.overlay(MagicMock(), 'fmt', '', busy, '', True, editor_state=(True, False, None))
+                buttons = [c.args for c in painted.call_args_list if c.args[3] == paths.BUTTON_TOP]
+                self.assertEqual([(b[2], b[-2]) for b in buttons], [(paths.WIDTH//2 + 4, ui.tr('stop'))])
+                self.assertIsNone(ui.device_controls(True, False, False, True, busy, True)[0][2])
 
     def test_button_state_controls_touch_actions(self):
         controls = ui.device_controls
@@ -836,7 +971,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(controls(True,False,False,False,False,False)[1][1:],('disabled',None))
         self.assertEqual(controls(True,False,False,False,False,True)[1][1:],('primary','toggle'))
         self.assertEqual(controls(True,False,False,True,True,True)[1][1:],('stop','toggle'))
-        self.assertEqual(controls(True,False,False,True,True,True)[0][1:],('disabled',None))
+        self.assertEqual(controls(True,False,False,True,True,True)[0][1:],('hidden',None))
         self.assertEqual(controls(True,True,False,False,False,True)[1][2],None)
 
     def test_fast_overlapping_motion_stress(self):

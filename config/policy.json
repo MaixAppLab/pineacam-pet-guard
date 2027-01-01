@@ -1,5 +1,6 @@
 {
   "language": "zh",
+  "display_mode": "dev",
   "zone_defined": false,
   "approach_margin": 0.20,
   "volume": 35,
@@ -10,7 +11,7 @@
   "min_request_interval_seconds": 3.0,
   "max_requests_per_minute": 12,
   "identity_refresh_seconds": 5.0,
-  "single_pet_confidence": 0.90,
+  "single_pet_confidence": 0.70,
   "disappearance_seconds": 1.5,
   "disappearance_frames": 8
 }

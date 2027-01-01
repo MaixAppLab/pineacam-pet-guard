@@ -1,17 +1,18 @@
 id: pet_guard
 name: Pet Guard
-name[zh]: 宠物守门员
-version: 0.16.0
+name[zh]: 宠爱有方
+version: 0.16.2
 author: OpenBMB_CamAI
-icon: icon.png
-desc: Multi-pet zone monitoring with local YOLO and MiniCPM-V
-desc[zh]: 多宠物区域监测与语音提醒
+icon: app.png
+desc: AI-powered pet recognition, personalized guidance, and positive reinforcement for safer, happier pets.
+desc[zh]: AI 智能识宠，个性化行为引导与语音鼓励，守护宠物安全，培养良好习惯。
 exclude:
   - __pycache__
   - dist
   - .gitignore
   - .env
   - tests
+  - tools
   - sounds/*_no.wav
   - sounds/*_good.wav
   - pet_images
@@ -19,3 +20,56 @@ exclude:
   - fault.log
   - fault.log.1
   - fault.log.2
+files:
+  - config/i18n.json
+  - config/pets.json
+  - config/policy.json
+  - pet_images/.gitkeep
+  - pet_images/gougou.jpg
+  - pet_images/maomao.jpg
+  - pet_images/mooncake.jpg
+  - petguard/__init__.py
+  - petguard/audio.py
+  - petguard/config.py
+  - petguard/diagnostics.py
+  - petguard/guard.py
+  - petguard/hardware.py
+  - petguard/i18n.py
+  - petguard/network.py
+  - petguard/observations.py
+  - petguard/paths.py
+  - petguard/profiles.py
+  - petguard/runtime.py
+  - petguard/server.py
+  - petguard/setup_key.py
+  - petguard/statistics.py
+  - petguard/tracking.py
+  - petguard/traits.py
+  - petguard/ui.py
+  - petguard/vision.py
+  - petguard/zones.py
+  - prompts/pet_identity.txt
+  - sounds/approved_exit.wav
+  - sounds/gougou_good.wav
+  - sounds/gougou_no.wav
+  - sounds/maomao_good.wav
+  - sounds/maomao_no.wav
+  - sounds/mooncake_good.wav
+  - sounds/mooncake_no.wav
+  - sounds/unauthorized_entry.wav
+  - tests/test_exit.py
+  - tests/test_guard.py
+  - tests/test_hardware.py
+  - tests/test_lan_page.py
+  - tests/test_language.py
+  - tests/test_launcher.py
+  - tests/test_statistics.py
+  - tools/build_icon.py
+  - web/index.html
+  - .env
+  - .env.example
+  - app.yaml
+  - icon.png
+  - LICENSE
+  - main.py
+  - README.md

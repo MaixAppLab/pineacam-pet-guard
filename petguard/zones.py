@@ -1,27 +1,17 @@
 """Touchscreen zone editing and camera-coordinate geometry."""
-import json
-import os
-import tempfile
 
 from .paths import DRAW_BOTTOM, HEADER_HEIGHT, HEIGHT, WIDTH
 
 
 class ZoneEditor:
-    """Touch coordinates are screen pixels; saved coordinates are normalized."""
-    def __init__(self, path):
-        self.path = path
+    """Keep confirmed normalized bounds only for this launch of the app."""
+    def __init__(self):
         self.ready = False
         self.drawing = False
         self.anchor = None
         self.rect = None
         self.was_down = False
         self.bounds = None
-        try:
-            data = json.loads(path.read_text(encoding='utf-8'))
-            self.bounds = configured_zone(data)
-            self.ready = self.bounds is not None
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
 
     def begin(self):
         self.drawing = True
@@ -49,21 +39,7 @@ class ZoneEditor:
     def save(self):
         if self.anchor or self.rect is None:
             raise ValueError('Draw a rectangle first')
-        data = json.loads(self.path.read_text(encoding='utf-8'))
         bounds = [n / size for n, size in zip(self.rect, (WIDTH,HEIGHT,WIDTH,HEIGHT))]
-        data.update(zone=bounds, zone_defined=True)
-        temp = None
-        try:
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent, delete=False) as f:
-                temp = f.name
-                json.dump(data, f, ensure_ascii=False, indent=2)
-                f.write('\n')
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp, self.path)
-        finally:
-            if temp and os.path.exists(temp):
-                os.unlink(temp)
         self.bounds = bounds
         self.ready = True
         self.cancel()
@@ -91,15 +67,3 @@ def touches_zone(box, zone, margin=0):
     return (box['w'] > 0 and box['h'] > 0 and box['x'] < r + margin
             and box['x'] + box['w'] > l - margin and box['y'] < b + margin
             and box['y'] + box['h'] > t - margin)
-
-
-def configured_zone(settings):
-    """Only explicitly confirmed normalized rectangles can arm guard mode."""
-    if settings.get('zone_defined') is not True:
-        return None
-    bounds = settings.get('zone')
-    if (not isinstance(bounds, list) or len(bounds) != 4
-            or any(type(n) not in (int, float) for n in bounds)
-            or not (0 <= bounds[0] < bounds[2] <= 1 and 0 <= bounds[1] < bounds[3] <= 1)):
-        raise ValueError('Invalid saved zone')
-    return bounds

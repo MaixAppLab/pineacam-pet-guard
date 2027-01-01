@@ -7,10 +7,10 @@ import logging
 import threading
 import time
 
-from . import paths, profiles
+from . import config as settings, paths, profiles
 from .audio import play_audio, wav_pcm
-from .config import identity_config, load_key
-from .diagnostics import LOG, error_location, exit_signal, process_health, timing
+from .config import InvalidProfiles, display_mode, identity_config, load_key
+from .diagnostics import LOG, boot_info, clock_offset, error_location, exit_signal, process_health, timing
 from .guard import Guard
 from .hardware import HardwareIO, _busy_marker, open_touch
 from .i18n import LANGUAGE, tr
@@ -19,15 +19,37 @@ from .profiles import PROFILE_LOCK
 from .server import lan_page
 from .statistics import Statistics
 from .tracking import LocalDetector
-from .ui import PetSettings, device_controls, draw_detections, overlay
+from .ui import (CONFIRM_EXIT_BUTTON, EXIT_BUTTON, STAY_BUTTON, PetSettings,
+                 device_controls, draw_detections, exit_page, hit_button, overlay, paint_controls)
 from .vision import identify, snapshot
 from .observations import Observation
 from .zones import ZoneEditor, zone_geometry
 
 
+def guard_blocker(model, key, config, config_error):
+    if model is None:
+        return 'guardModelMissing'
+    if not key:
+        return 'guardKeyMissing'
+    if not config:
+        return config_error
+    return ''
+
+
+def retry_label(status, seconds):
+    key = {'DNS error': 'retryDNS', 'Connection error': 'retryNetwork',
+           'Network error': 'retryNetwork', 'TLS error': 'retryTLS',
+           'HTTP 401': 'retryAuth', 'HTTP 403': 'retryAuth'}.get(status, 'apiRetry')
+    if status.startswith('Timeout'):
+        key = 'retryTimeout'
+    elif status.startswith('HTTP 429'):
+        key = 'retryLimit'
+    return tr(key, s=seconds)
+
+
 def start():
     """Keep diagnostics on the board even if the IDE console disappears."""
-    print(f'[pet_guard] Starting v0.16.0 ({LANGUAGE}) from {__file__}', flush=True)
+    print(f'[pet_guard] Starting v0.16.2 ({LANGUAGE}) from {__file__}', flush=True)
     with ExitStack() as cleanup:
         try:
             paths.DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -46,7 +68,7 @@ def start():
                 cleanup.callback(faulthandler.disable)
         except (OSError, RuntimeError):
             print('[pet_guard] Board diagnostics partially unavailable', flush=True)
-        LOG.info('Starting v0.16.0 health=%s', process_health())
+        LOG.info('Starting v0.16.2 board=%s health=%s', boot_info(), process_health())
         try:
             run()
         except BaseException as error:
@@ -60,17 +82,47 @@ def start():
         LOG.info('Normal exit; resources released')
 
 
-def run():
-    from maix import app, audio, camera, display, image, touchscreen
+def finalize_session(stats, guard, stop, playback, reason):
+    """Count only completed audio, then durably close the current session."""
+    stop.set()
+    if playback is not None:
+        try:
+            completed = playback.result() is True
+        except Exception:
+            completed = False
+        if completed and guard.audio_inflight:
+            _, name, kind = guard.audio_inflight
+            stats.cue(name, kind)
+        guard.audio_finished(completed, time.monotonic())
+    stats.stop(reason)
+    if stats.error:
+        LOG.error('Session close could not be persisted; check device storage')
 
-    with _busy_marker(), ExitStack() as resources:
+
+def run():
+    from maix import app, audio, camera, display, err, image, touchscreen
+
+    with ExitStack() as resources:
+        # ExitStack unwinds in reverse order. Mark each step before it can block.
+        def trace_close(name):
+            resources.callback(LOG.info, 'Shutdown: closing %s', name)
+
+        # MAP uses a JPEG copy, never live hardware. Join it last so a slow
+        # connection cannot hold the camera reservation during an interrupt.
+        network = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+        trace_close('network worker')
+        resources.enter_context(_busy_marker())
+        trace_close('hardware reservation')
         stats = Statistics(paths.DATA / 'statistics/events.jsonl')
         resources.enter_context(lan_page(stats=stats))
+        trace_close('LAN server')
         started = time.monotonic()
+        offset = clock_offset()
         image.load_font("pet", "/maixapp/share/font/sans.ttf", 22)
 
         screen = display.Display()
         resources.callback(screen.close)
+        trace_close('display')
         if (screen.width(), screen.height()) != (WIDTH, HEIGHT):
             raise RuntimeError(f"expected {WIDTH}x{HEIGHT} display")
 
@@ -96,31 +148,48 @@ def run():
             buff_num=5,
         )
         resources.callback(cam.close)
+        trace_close('camera')
 
         touch = open_touch(touchscreen)
         resources.callback(touch.close)
+        trace_close('touchscreen')
 
-        layer = screen.add_channel()
-        resources.callback(layer.close)
+        mode = display_mode(paths.ROOT)
+        composite = mode == 'dev'
+        print(f'[pet_guard] Display: {mode}', flush=True)
+        layer = screen if composite else screen.add_channel()
+        if not composite:
+            resources.callback(layer.close)
+            trace_close('overlay')
+        ui_format = image.Format.FMT_RGB888 if composite else layer.format()
 
         pressed = False
+        key_revision = settings.KEY_REV
         key = load_key()
+        next_key_check = time.monotonic() + 2 if not key else None
         config = None
+        config_error = 'checkConfig'
         # Capture before reading; a concurrent web save will force a reload.
         loaded_revision = profiles.PROFILE_REV
         try:
-            config, bounds, sounds, volume, margin, policy = identity_config()
+            config, _, sounds, volume, margin, policy = identity_config()
             message = tr('vlmReady' if key else 'keyMissing')
-        except Exception:
-            message = tr('checkConfig')
-            bounds, sounds, volume, margin = None, {}, 35, 0
+        except Exception as error:
+            config_error = 'guardProfilesInvalid' if isinstance(error, InvalidProfiles) else 'checkConfig'
+            LOG.warning('Guard config failed: %s at %s', config_error, error_location(error))
+            message = tr(config_error)
+            sounds, volume, margin = {}, 35, 0
             policy = dict(warning_margin=0, entry_frames=3, exit_frames=3,
                           retry_seconds=.5, identity_refresh_seconds=5)
+        if not key:
+            LOG.warning('Guard disabled: missing MAP key; configure %s', paths.DATA / '.env')
+        if detector.model is None:
+            LOG.warning('Guard disabled: detector unavailable: %s', detector.error)
+        blocker = guard_blocker(detector.model, key, config, config_error)
         print(f"[pet_guard] {message}", flush=True)
-        editor = ZoneEditor(paths.ROOT / 'config/policy.json')
-        if editor.ready:
-            bounds = editor.bounds
-        zone, approach = zone_geometry(bounds, camera_width, camera_height, margin, policy)
+        editor = ZoneEditor()
+        zone, approach = zone_geometry(editor.bounds if editor.ready else None,
+                                       camera_width, camera_height, margin, policy)
         guard = Guard(sounds, approach, policy['entry_frames'], policy['exit_frames'],
                       policy['retry_seconds'], policy['identity_refresh_seconds'],
                       policy.get('disappearance_seconds', 1.5), policy.get('disappearance_frames', 8),
@@ -135,9 +204,13 @@ def run():
         stalled = False
         request = playback = None
         settings_page = None
+        confirming_exit = False
+        end_reason = 'app exiting'
         stop = threading.Event()
         speaker = resources.enter_context(ThreadPoolExecutor(max_workers=1))
-        network = resources.enter_context(ThreadPoolExecutor(max_workers=1))
+        trace_close('audio worker')
+        LOG.info('Preview mode=%s single_pet_confidence=%.2f', mode,
+                 policy.get('single_pet_confidence', SINGLE_PET_CONFIDENCE))
         previous = None
         detector_status = (
             tr('modelLoaded')
@@ -149,12 +222,47 @@ def run():
         LOG.info('Preview started; guard off')
 
         def show_ui(state):
-            layer.show(overlay(image, layer.format(), *state))
+            layer.show(overlay(image, ui_format, *state))
+            return True
+
+        def ui_state(now):
+            label = tr('apiReady') if armed else tr('apiIdle')
+            if request:
+                label = tr('apiWorking', s=int(now-request.sent))
+            elif armed and now < guard.scene_retry:
+                label = retry_label(guard.scene_status, int(guard.scene_retry-now)+1)
+            elif armed and now < guard.request_deadline(now) and guard.due_tracks(guard.last_visible, now):
+                label = tr('apiCooldown', s=int(guard.request_deadline(now)-now)+1)
+            return (message if message in ('save_error','wav_error') else '', playback is not None,
+                    '', armed, label, (editor.ready, editor.drawing, editor.rect),
+                    not blocker, request is not None, bool(editor.anchor), blocker)
+
+        def show_preview(frame, state):
+            # Never send an isolated controls layer to the IDE. Snapshot encoding
+            # and inference have already finished before modifying this frame.
+            if frame.format() != ui_format:
+                frame = frame.to_format(ui_format)
+            if (camera_width, camera_height) != (WIDTH, HEIGHT):
+                frame = frame.resize(WIDTH, HEIGHT, image.Fit.FIT_FILL)
+            paint_controls(frame, image, *state)
+            screen.show(frame, image.Fit.FIT_FILL)
+
+        def show_confirmation():
+            result = layer.show(exit_page(image, ui_format, armed, editor.drawing))
+            if result is not None and result != err.Err.ERR_NONE:
+                raise RuntimeError('Could not display exit confirmation')
             return True
 
         try:
             while not app.need_exit():
                 now = time.monotonic()
+                if key_revision != settings.KEY_REV or (next_key_check is not None and now >= next_key_check):
+                    key_revision = settings.KEY_REV
+                    key = load_key()
+                    next_key_check = None if key else now + 2
+                    if key:
+                        LOG.info('MAP key detected; checking Guard availability')
+                        next_overlay = 0
                 if not armed and loaded_revision != profiles.PROFILE_REV:
                     with PROFILE_LOCK:
                         try:
@@ -164,11 +272,18 @@ def run():
                             if settings_page is not None:
                                 settings_page = PetSettings(paths.ROOT)
                                 settings_page.notice = tr('profilesUpdated')
-                        except (OSError,ValueError,KeyError,TypeError):
+                        except (OSError,ValueError,KeyError,TypeError) as error:
                             config = None
-                            message = tr('checkConfig')
+                            config_error = 'guardProfilesInvalid' if isinstance(error, InvalidProfiles) else 'checkConfig'
+                            LOG.warning('Guard config reload failed: %s at %s', config_error, error_location(error))
+                            message = tr(config_error)
                         loaded_revision = profiles.PROFILE_REV
+                blocker = guard_blocker(detector.model, key, config, config_error)
                 if now-last_health >= 10:
+                    current_offset = clock_offset()
+                    if abs(current_offset - offset) >= 5:
+                        LOG.warning('Wall clock shift=%+.1fs runtime=%.1fs', current_offset-offset, now-started)
+                    offset = current_offset
                     LOG.info('Heartbeat fps=%.1f tracks=%d api=%s audio=%s guard=%s health=%s',
                              frames_since_health/(now-last_health), len(guard.tracks),
                              request is not None, playback is not None, armed, process_health())
@@ -197,9 +312,32 @@ def run():
                 touch_start = down and not pressed and 0 <= x < WIDTH and 0 <= y < HEIGHT
                 tapped = touch_start and y >= BUTTON_TOP
                 pressed = down
+                # The dialog owns touch and display, not the guard loop. Require
+                # a fresh press for either choice, even after dragging from Exit.
+                exit_now = False
+                if confirming_exit:
+                    if touch_start and hit_button(x, y, STAY_BUTTON):
+                        confirming_exit = False
+                        previous, next_overlay = None, 0
+                        if editor.drawing:
+                            editor.was_down = True  # Ignore Stay until release.
+                    elif touch_start and hit_button(x, y, CONFIRM_EXIT_BUTTON):
+                        exit_now = True
+                    touch_start = tapped = False
+                elif touch_start and hit_button(x, y, EXIT_BUTTON):
+                    if armed or editor.drawing:
+                        # Never accept blind confirmation after a display error.
+                        confirming_exit = bool(hardware.call('exit dialog', show_confirmation))
+                    else:
+                        exit_now = True
+                if exit_now:
+                    end_reason = 'user exit'
+                    stop.set()
+                    hardware.call('exit screen', lambda: layer.show(exit_page(image, ui_format, waiting=True)))
+                    break
                 if settings_page is not None:
                     if touch_start and settings_page.menu and 390 <= x < 620 and 285 <= y < 381:
-                        hardware.call('settings display', lambda: layer.show(settings_page.render(image,layer.format(),saving=True)))
+                        hardware.call('settings display', lambda: layer.show(settings_page.render(image,ui_format,saving=True)))
                     if touch_start and settings_page.tap(x,y,sounds) == 'back':
                         settings_page = None
                         previous, next_overlay = None, 0
@@ -207,7 +345,7 @@ def run():
                     else:
                         if settings_page.dirty:
                             def show_settings():
-                                layer.show(settings_page.render(image, layer.format()))
+                                layer.show(settings_page.render(image, ui_format))
                                 return True
                             settings_page.dirty = not hardware.call('settings display', show_settings)
                         time.sleep(.02)
@@ -230,9 +368,9 @@ def run():
                 if tapped:
                     controls = device_controls(editor.ready, editor.drawing, bool(editor.rect) and not editor.anchor,
                                                armed, request is not None or playback is not None,
-                                               bool(config and key and detector.model is not None))
+                                               not blocker, blocker)
                     action = controls[min(len(controls)-1,x//(WIDTH//len(controls)))][2]
-                if editor.drawing:
+                if editor.drawing and not confirming_exit:
                     editor.touch(x,y,down)
                     if tapped:
                         if action == 'redraw':
@@ -270,11 +408,10 @@ def run():
                             except Exception as error:
                                 message = 'wav_error'
                                 print('[pet_guard]', message, error, flush=True)
-                                hardware.call('overlay', show_ui, (message, False, detector_status, armed,
-                                              tr('audioError'), (editor.ready, False, None), True, False, False))
+                                next_overlay = 0
                                 continue
                         with PROFILE_LOCK:
-                            if not armed and loaded_revision != profiles.PROFILE_REV:
+                            if not armed and (loaded_revision != profiles.PROFILE_REV or key_revision != settings.KEY_REV):
                                 continue  # A web save raced this tap. Reload before arming.
                             armed = not armed
                             if armed:
@@ -363,7 +500,12 @@ def run():
                             last_error = now
                     try:
                         stage = 'display'
-                        hardware.call('display', screen.show, frame, image.Fit.FIT_FILL)
+                        if confirming_exit:
+                            continue  # Keep the opaque dialog on either display channel.
+                        if composite:
+                            hardware.call('display', show_preview, frame, ui_state(now))
+                        else:
+                            hardware.call('display', screen.show, frame, image.Fit.FIT_FILL)
                     finally:
                         del frame
                 else:
@@ -373,34 +515,22 @@ def run():
                         LOG.warning('No camera frames for 2s')
                         detector_status = tr('noFrames')
                     time.sleep(0.005)
-                if now >= next_overlay:
-                    label = tr('apiReady') if armed else tr('apiIdle')
-                    if request:
-                        label = tr('apiWorking', s=int(now-request.sent))
-                    elif armed and now < guard.scene_retry:
-                        label = tr('apiRetry', s=int(guard.scene_retry-now)+1)
-                    elif armed and now < guard.request_deadline(now) and guard.due_tracks(guard.last_visible, now):
-                        label = tr('apiCooldown', s=int(guard.request_deadline(now)-now)+1)
-                    # Cache only visible overlay inputs, not changing detection counts or
-                    # VLM details which are logged/drawn separately on the preview.
-                    ui_message = message if message in ('save_error','wav_error') else ''
-                    state = (ui_message, playback is not None, '', armed, label,
-                             (editor.ready, editor.drawing, editor.rect), bool(config and key and detector.model is not None),
-                             request is not None, bool(editor.anchor))
+                if not confirming_exit and not composite and now >= next_overlay:
+                    state = ui_state(now)
                     if state != previous:
                         if hardware.call('overlay', show_ui, state):
                             previous = state
                     next_overlay = now + 0.2
-            LOG.info('MaixPy requested exit (app.need_exit)')
-        except (KeyboardInterrupt, SystemExit):
-            stats.stop('app interrupted')
-            raise
-        except BaseException:
-            stats.stop('app failure')
+            LOG.info('User requested exit' if end_reason == 'user exit' else 'MaixPy requested exit (app.need_exit)')
+        except BaseException as error:
+            end_reason = 'app interrupted' if isinstance(error, (KeyboardInterrupt, SystemExit)) else 'app failure'
+            LOG.warning('Loop exception=%s%s', error_location(error), exit_signal(error))
             raise
         finally:
-            stats.stop('app exiting')
-            stop.set()
+            LOG.info('Shutdown: reason=%s stage=%s armed=%s network_pending=%s audio_pending=%s',
+                     end_reason, stage, armed, request is not None and not request.future.done(),
+                     playback is not None and not playback.done())
+            finalize_session(stats, guard, stop, playback, end_reason)
             guard.reset_session()
             LOG.info('Loop ending stage=%s health=%s', stage, process_health())
             print(

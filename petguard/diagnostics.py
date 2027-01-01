@@ -2,11 +2,27 @@
 from pathlib import Path
 import logging
 import signal
+import time
 
 
 LOG = logging.getLogger('pet_guard')
 LOG.addHandler(logging.NullHandler())
 LOG.propagate = False
+
+
+def boot_info():
+    """Best-effort boot context, independent of the board's wall clock."""
+    values = {}
+    for key, path in [('boot', '/proc/sys/kernel/random/boot_id'), ('uptime_s', '/proc/uptime')]:
+        try:
+            values[key] = Path(path).read_text().split()[0][:12]
+        except (OSError, IndexError, UnicodeError):
+            continue
+    return values
+
+
+def clock_offset():
+    return time.time() - time.monotonic()
 
 
 def process_health():

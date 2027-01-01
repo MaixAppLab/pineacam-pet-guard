@@ -27,8 +27,11 @@ html:lang(zh) :is(h1,h2){
 }
 html:lang(zh) h1{font-size:clamp(2rem,5vw,3.25rem);margin:10px 0 12px}
 html:lang(zh) h2{font-size:clamp(1.35rem,3vw,1.8rem)}
+nav{height:auto;min-height:60px;flex-wrap:wrap;padding-block:10px}
+#keyPage{max-width:760px}#keyPage code{display:block;overflow-wrap:anywhere;padding:12px;background:var(--card);border-radius:10px}
+#keyPage [hidden],.navtools [hidden]{display:none}
 </style></head><body>
-<header><nav><div class="brand"><span class="mark" aria-hidden="true">{{mark}}</span> {{brand}}</div><div class="navtools"><span class="tag" id="state" role="status">{{connecting}}</span><a class="link" id="switch" href="/settings">{{settings}}</a></div></nav></header>
+<header><nav><div class="brand"><span class="mark" aria-hidden="true">{{mark}}</span> {{brand}}</div><div class="navtools"><span class="tag" id="state" role="status">{{connecting}}</span><a class="link" id="keyLink" href="/config">{{keyConfig}}</a><a class="link" id="switch" href="/settings">{{settings}}</a></div></nav></header>
 <main><section class="hero"><span class="eyebrow">{{journal}}</span><h1>{{statistics}}</h1><p>{{intro}}</p><div class="metrics" id="metrics"></div></section>
 <p id="notice" role="status"></p><section><div class="section-head"><h2>{{yourPets}}</h2><small>{{allPeriods}}</small></div><div class="grid" id="cards"></div></section>
 <section><div class="section-head"><h2>{{periods}}</h2><small>{{latest}}</small></div><div id="periods"></div></section></main>
@@ -36,6 +39,15 @@ html:lang(zh) h2{font-size:clamp(1.35rem,3vw,1.8rem)}
 <main id="settings" hidden><section class="hero"><span class="eyebrow">{{configuration}}</span><h1>{{petSettings}}</h1><p>{{editorIntro}}</p></section>
 <form id="editor"><div class="section-head"><h2>{{profiles}}</h2><small>{{capacity}}</small></div><p class="sub">{{required}}</p>
 <div id="forms"></div><div class="toolbar"><button type="button" id="add" disabled>{{add}}</button><button class="primary" id="save" disabled>{{save}}</button></div><p id="feedback" role="status"></p></form></main>
+<main id="keyPage" hidden>
+ <section class="hero"><span class="eyebrow">{{configuration}}</span><h1>{{keyTitle}}</h1><p>{{keyIntro}}</p></section>
+ <section id="keyTunnel" hidden><p>{{keyLocalOnly}}</p><code id="tunnelCommand"></code>
+ <p><a href="http://127.0.0.1:18080/config" rel="noreferrer">http://127.0.0.1:18080/config</a></p></section>
+ <form id="keyForm" hidden autocomplete="off">
+  <div class="editgrid"><label class="wide">{{keyTitle}}<input id="keyInput" type="password" required maxlength="4096" autocomplete="new-password" spellcheck="false" autocapitalize="none"></label></div>
+  <div class="toolbar"><button class="primary" id="saveKey" disabled>{{keyAdd}}</button></div>
+ </form><p role="status" id="keyFeedback"></p>
+</main>
 <script>
  'use strict';
 const strings=@@STRINGS@@;
@@ -64,7 +76,40 @@ const rows=Object.entries(s.pets).filter(([n])=>n.trim().toLowerCase()!=='unknow
 $('state').textContent=r.armed?'● '+t('guardOn'):t('guardOff');$('state').className='tag'+(r.armed?' active':'');$('notice').textContent=r.error?t('storageError'):r.skipped?t('skipped'):'';$('updated').textContent=t('updated',{time:new Date().toLocaleTimeString(document.documentElement.lang)});$('reset').disabled=r.armed||!r.sessions.length;$('reset').title=r.armed?t('stopFirst'):''}
 let busy=false;async function refresh(){if(busy)return;busy=true;try{const res=await fetch('/api/stats',{cache:'no-store'});if(!res.ok)throw Error();render(await res.json())}catch(e){$('state').textContent=t('disconnected');$('state').className='tag offline';$('notice').textContent=t('stale');$('reset').disabled=true}finally{busy=false}}
 $('reset').onclick=async()=>{if(!confirm(t('resetConfirm')))return;$('reset').disabled=true;try{const res=await fetch('/api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:'{"confirm":true}'});if(!res.ok)alert(res.status===409?t('stopFirst'):t('resetFailed'));}catch(e){alert(t('unreachable'))}await refresh()};
-if(location.pathname!=='/settings'){refresh();setInterval(refresh,5000)}else{
+if(location.pathname==='/config'){
+ document.querySelector('main').hidden=true;document.querySelector('footer').hidden=true;
+ $('keyPage').hidden=false;$('keyLink').hidden=true;$('switch').href='/';$('switch').textContent=t('dashboard');
+ document.title=t('brand')+' · '+t('keyConfig');
+ const input=$('keyInput'), button=$('saveKey'), note=$('keyFeedback');
+ let info=null, submitting=false;
+ function showKeyState(data){
+   info=data;$('state').textContent=t(data.configured?'keyPresent':'keyAbsent');
+   button.textContent=t(data.configured?'keyChange':'keyAdd');
+   $('keyTunnel').hidden=data.local||data.managed;
+   $('keyForm').hidden=!data.local||data.managed;
+   button.disabled=input.disabled=!data.local||data.armed||data.managed;
+   if(data.managed)note.textContent=t('keyManaged');else if(data.armed)note.textContent=t('stopEdit');
+   if(!data.local)$('tunnelCommand').textContent=`ssh -N -L 127.0.0.1:18080:127.0.0.1:8080 root@${location.hostname}`;
+ }
+ async function loadKey(){
+   try{const r=await fetch('/api/key',{cache:'no-store'});if(!r.ok)throw Error();
+     const data=await r.json();note.textContent='';showKeyState(data);
+     if(data.armed && data.local && !data.managed)setTimeout(loadKey,2000);
+   }catch{note.textContent=t('unreachable');$('state').textContent=t('disconnected')}
+ }
+ $('keyForm').onsubmit=async e=>{
+   e.preventDefault();if(!info||button.disabled||submitting)return;
+   const key=input.value.trim();if(!/^[!-~]+$/.test(key)){note.textContent=t('keyInvalid');return}
+   if(info.configured&&!confirm(t('keyConfirm')))return;
+   submitting=true;button.disabled=input.disabled=true;note.textContent=t('saving');input.value='';
+   try{
+     const r=await fetch('/api/key',{method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,revision:info.revision})});
+     if(!r.ok){note.textContent=await apiError(r);return}
+     showKeyState({...info,...await r.json()});note.textContent=t('keySaved');
+   }catch{note.textContent=t('unreachable')}finally{submitting=false;button.disabled=input.disabled=false}
+ };
+ window.addEventListener('pagehide',()=>{input.value=''});loadKey();
+}else if(location.pathname!=='/settings'){refresh();setInterval(refresh,3 * 60 * 1000)}else{
  document.querySelector('main').hidden=true;document.querySelector('footer').hidden=true;$('settings').hidden=false;$('switch').href='/';$('switch').textContent=t('dashboard');document.title=t('brand')+' · '+t('settings');
  let draft=[],revision='',media={images:[],sounds:[]},profiles={},locked=true,dirty=false,saving=false;
  const previews=new WeakMap();

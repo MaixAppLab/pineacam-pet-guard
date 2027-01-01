@@ -10,11 +10,13 @@ import socket
 import threading
 import wave
 
-from . import paths, profiles
+from . import config, paths, profiles
+from .setup_key import save_key
 from .diagnostics import LOG
 from .i18n import localized_page, tr
 from .profiles import PROFILE_LOCK, ProfileError, media_choices, media_file, profile_path, save_managed_profiles, store_media, validate_profiles, web_profiles
 from .statistics import Statistics
+from .traits import species_id
 
 
 def dashboard_profiles(root):
@@ -26,7 +28,7 @@ def dashboard_profiles(root):
             name = p['name']
             if not isinstance(name, str) or not name.strip() or name.casefold() == 'unknown':
                 continue
-            profile = profiles[name] = {'species':p.get('species',''), 'avatar':None}
+            profile = profiles[name] = {'species':species_id(p.get('species','')), 'avatar':None}
             files = [p['avatar']] if p.get('avatar') else [name+ext for ext in ('.jpg','.png','.jpeg')]
             for file in files:
                 if not isinstance(file,str) or Path(file).name != file:
@@ -44,6 +46,20 @@ def dashboard_profiles(root):
 
 
 class LanPageHandler(BaseHTTPRequestHandler):
+    def local_key_access(self):
+        # A forwarded browser uses the camera's loopback socket. Host alone
+        # is untrusted; check both ends and reject DNS-rebinding hostnames.
+        host, _, port = self.headers.get('Host','').partition(':')
+        return (self.client_address[0] == '127.0.0.1' and
+                self.connection.getsockname()[0] == '127.0.0.1' and
+                host in ('127.0.0.1', 'localhost') and (not port or port.isdecimal()))
+
+    def end_headers(self):
+        if self.path.split('?',1)[0] in ('/config', '/api/key'):
+            self.send_header('X-Frame-Options', 'DENY')
+            self.send_header('Content-Security-Policy', "frame-ancestors 'none'; form-action 'none'; connect-src 'self'; base-uri 'none'")
+        super().end_headers()
+
     def editor_error(self, status, message):
         # HTTP reason phrases cannot carry Chinese; use a UTF-8 JSON body.
         body = json.dumps({'error': message}, ensure_ascii=False).encode()
@@ -74,7 +90,13 @@ class LanPageHandler(BaseHTTPRequestHandler):
             except OSError:
                 self.send_error(503); return
             mime = 'application/json; charset=utf-8'
-        elif route == '/settings':
+        elif route == '/api/key':
+            with PROFILE_LOCK, self.server.stats.lock:
+                key, managed = config.key_info()
+                body = json.dumps(dict(configured=bool(key), managed=managed, local=self.local_key_access(),
+                                       armed=self.server.stats.active is not None, revision=config.KEY_REV)).encode()
+            mime = 'application/json; charset=utf-8'
+        elif route in ('/settings', '/config'):
             body, mime = self.server.page, 'text/html; charset=utf-8'
         elif route == '/api/pets':
             try:
@@ -117,8 +139,10 @@ class LanPageHandler(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_POST(self):
-        if self.path not in ('/api/reset','/api/pets','/api/media'):
+        if self.path not in ('/api/reset','/api/pets','/api/media','/api/key'):
             self.send_error(404); return
+        if self.path == '/api/key' and not self.local_key_access():
+            self.editor_error(403,tr('keyLocalOnly')); return
         # No PIN. Require browser same-origin JSON, not a cross-site form.
         upload = self.path == '/api/media'
         if (self.headers.get('Origin') != 'http://' + self.headers.get('Host','')
@@ -126,7 +150,7 @@ class LanPageHandler(BaseHTTPRequestHandler):
             self.send_error(403); return
         try:
             size = int(self.headers.get('Content-Length','0'))
-            if not 0 < size <= (2*1024*1024 if upload else 65536 if self.path == '/api/pets' else 128):
+            if not 0 < size <= (2*1024*1024 if upload else 65536 if self.path == '/api/pets' else 8192 if self.path == '/api/key' else 128):
                 raise ValueError()
             raw = self.rfile.read(size)
             if len(raw) != size:
@@ -135,7 +159,21 @@ class LanPageHandler(BaseHTTPRequestHandler):
                 with PROFILE_LOCK, self.server.stats.lock:
                     if self.server.stats.active is not None:
                         self.editor_error(409,tr('stopEdit')); return
-                    if upload:
+                    if self.path == '/api/key':
+                        payload = json.loads(raw)
+                        if not isinstance(payload, dict) or type(payload.get('revision')) is not int:
+                            raise ValueError()
+                        if config.key_info()[1]:
+                            self.editor_error(403,tr('keyManaged')); return
+                        if config.KEY_REV != payload['revision']:
+                            self.editor_error(409,tr('keyConflict')); return
+                        try:
+                            save_key(payload.get('key'))
+                        except ValueError:
+                            self.editor_error(400,tr('keyInvalid')); return
+                        config.KEY_REV += 1
+                        reply = dict(configured=True, revision=config.KEY_REV)
+                    elif upload:
                         reply = dict(filename=store_media(raw,self.headers.get('X-Pet-Media','')))
                     else:
                         payload = json.loads(raw)

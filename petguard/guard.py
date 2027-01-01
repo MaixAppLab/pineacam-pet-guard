@@ -89,6 +89,7 @@ class Guard:
         self.audio_retry = 0
         self.scene_failures = 0
         self.scene_retry = 0
+        self.scene_status = ''
         self.min_request_interval_seconds = min_request_interval_seconds
         self.max_requests_per_minute = max_requests_per_minute
         self.request_times = deque()
@@ -269,9 +270,11 @@ class Guard:
         return True
 
     def api_outcome(self, status, now):
+        self.scene_status = status
         if status and status != 'No pets':
             self.scene_failures += 1
-            delay = min(60, 2 ** min(self.scene_failures, 6))
+            before_upload = status in ('DNS error', 'Connection error', 'Timeout (connect)')
+            delay = min(10 if before_upload else 60, 2 ** min(self.scene_failures, 6))
             if status.startswith('HTTP 429'):
                 delay = min(300, 30 * 2 ** min(self.scene_failures-1, 4))
                 if 'retry_after=' in status:
@@ -279,6 +282,7 @@ class Guard:
                     if supplied is not None:
                         delay = max(delay, supplied)
             self.scene_retry = now + delay
+            LOG.info('MAP cooldown status=%s delay=%.1fs', status, delay)
             print(f'[pet_guard] {status}; API cooldown {delay:.1f}s', flush=True)
         else:
             self.scene_failures = 0

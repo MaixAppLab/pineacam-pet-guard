@@ -9,8 +9,19 @@ import wave
 from . import paths
 from .audio import wav_pcm
 from .i18n import STRINGS, tr
+from .traits import editor_profile
 from .paths import BUTTON_TOP, DRAW_BOTTOM, HEADER_HEIGHT, HEIGHT, WIDTH
 from .profiles import PROFILE_LOCK, cue_paths, effective_pets, media_file, permission_overrides, profile_path, save_managed_profiles
+
+
+EXIT_BUTTON = (4, 2, 104, 36)
+STAY_BUTTON = (48, 310, 248, 56)
+CONFIRM_EXIT_BUTTON = (344, 310, 248, 56)
+
+
+def hit_button(x, y, rect):
+    left, top, width, height = rect
+    return left <= x < left + width and top <= y < top + height
 
 
 class DeviceTheme:
@@ -41,19 +52,20 @@ class DeviceTheme:
         self.text(c,x+max(6,(w-width)//2),y+(h-24)//2,label,fg)
 
 
-def device_controls(ready, drawing, can_confirm, armed, busy, available):
+def device_controls(ready, drawing, can_confirm, armed, busy, available, blocker=''):
     if drawing:
         return [(tr('redraw'),'working','redraw'),
                 (tr('confirm'),'primary','confirm') if can_confirm else ('','hidden',None),
                 (tr('cancel'),'secondary','cancel')]
-    edit = (tr('stopDraw') if armed else tr('busy'),'disabled',None) if armed or busy else (
-        tr('resetZone') if ready else tr('draw'),'secondary','draw')
     if armed:
-        guard = (tr('stop'),'stop','toggle')
-    elif ready and available and not busy:
+        # Keep Stop on the right without making the preview on the left tappable.
+        return [('', 'hidden', None), (tr('stop'), 'stop', 'toggle')]
+    edit = (tr('busy'),'disabled',None) if busy else (
+        tr('resetZone') if ready else tr('draw'),'secondary','draw')
+    if ready and available and not busy:
         guard = (tr('start'),'primary','toggle')
     else:
-        guard = (tr('drawFirst') if not ready else (tr('checkConfig') if not available else tr('wait')),'disabled',None)
+        guard = (tr('drawFirst') if not ready else (tr(blocker or 'checkConfig') if not available else tr('wait')),'disabled',None)
     return [edit,guard]
 
 
@@ -63,7 +75,7 @@ class PetSettings:
         self.root = root
         self.path = profile_path(root)
         self.permissions = paths.DATA / 'permissions.json'
-        self.pets = effective_pets(self.path, self.permissions)
+        self.pets = [editor_profile(p) for p in effective_pets(self.path, self.permissions)]
         if not self.pets or any(not isinstance(p, dict) or not isinstance(p.get('name'), str)
                                 or type(p.get('allowed')) is not bool for p in self.pets):
             raise ValueError('Invalid profiles')
@@ -161,7 +173,9 @@ class PetSettings:
             if path is None:
                 continue
             try:
-                thumb = image.load(str(path)).resize(144,144,image.Fit.FIT_COVER).to_format(fmt)
+                thumb = image.load(str(path)).resize(144,144,image.Fit.FIT_COVER)
+                if thumb.format() != fmt:
+                    thumb = thumb.to_format(fmt)
                 canvas.draw_image(24,72,thumb)
                 # Mask the square's corners with the card colour. Use pixel
                 # centres and integer spans; never modify the source photo.
@@ -185,6 +199,7 @@ class PetSettings:
         t = DeviceTheme(image)
         c = image.Image(WIDTH,HEIGHT,fmt,bg=t.paper)
         t.button(c,520,4,112,48,tr('back'),'secondary')
+        t.button(c,*EXIT_BUTTON,tr('exit'),'secondary')
         t.panel(c,12,60,616,168,t.card,12)
         self.avatar(c,image,fmt)
         p = self.pet
@@ -209,7 +224,7 @@ class PetSettings:
 
 
 def overlay(image, fmt, message, playing, detector_status, armed, api_status=None,
-            editor_state=(False, False, None), available=True, working=False, dragging=False):
+            editor_state=(False, False, None), available=True, working=False, dragging=False, blocker=''):
     """Create the transparent status layer shown above the camera preview."""
     canvas = image.Image(
         WIDTH,
@@ -217,17 +232,26 @@ def overlay(image, fmt, message, playing, detector_status, armed, api_status=Non
         fmt,
         bg=image.Color.from_rgba(0, 0, 0, 0),
     )
+    paint_controls(canvas, image, message, playing, detector_status, armed, api_status,
+                   editor_state, available, working, dragging, blocker)
+    return canvas
+
+
+def paint_controls(canvas, image, message, playing, detector_status, armed, api_status,
+                   editor_state, available, working, dragging, blocker=''):
+    """Draw directly on the RGB preview in MaixVision, or on the display overlay."""
     t = DeviceTheme(image)
     canvas.draw_rect(0, 0, WIDTH, HEADER_HEIGHT, t.forest, -1)
     ready, drawing, rect = editor_state
     title = (tr('preview') if dragging else tr('drag')) if drawing else (tr('guardOn') if armed else tr('idle'))
-    t.text(canvas,12,8,title,t.card)
+    t.button(canvas,*EXIT_BUTTON,tr('exit'),'secondary')
+    t.text(canvas,118,8,title,t.card)
     badge = (tr('saveFailed') if drawing and message == 'save_error' else tr('audioError') if message == 'wav_error' else
              tr('playing') if playing else api_status or tr('apiReady'))
     attention = working or playing or message in ('save_error','wav_error') or badge not in (tr('apiReady'),tr('apiIdle'))
     t.text(canvas,310,8,badge,t.warm if attention else t.leaf)
     t.button(canvas,532,2,104,36,tr('settings'),'disabled' if dragging else 'secondary')
-    controls = device_controls(ready,drawing,bool(rect) and not dragging,armed,working or playing,available)
+    controls = device_controls(ready,drawing,bool(rect) and not dragging,armed,working or playing,available,blocker)
     width = WIDTH//len(controls)
     for i,(label,style,_) in enumerate(controls):
         if style != 'hidden':
@@ -235,11 +259,24 @@ def overlay(image, fmt, message, playing, detector_status, armed, api_status=Non
     if drawing:
         cyan = t.leaf
         canvas.draw_rect(2,HEADER_HEIGHT,WIDTH-4,DRAW_BOTTOM-HEADER_HEIGHT,cyan,2)
-        if rect:
+        if rect and rect[2] > rect[0] and rect[3] > rect[1]:
             l,t,r,b = rect
             canvas.draw_rect(l,t,r-l,b-t,cyan,3)
             for x,y in ((l,t),(r,t),(l,b),(r,b)):
-                canvas.draw_rect(x-4,y-4,8,8,cyan,-1)
+                canvas.draw_rect(max(0,min(WIDTH-8,x-4)),y-4,8,8,cyan,-1)
+
+
+def exit_page(image, fmt, armed=False, drawing=False, waiting=False):
+    """Opaque confirmation/shutdown screen on the same display channel."""
+    t = DeviceTheme(image)
+    canvas = image.Image(WIDTH,HEIGHT,fmt,bg=t.paper)
+    t.panel(canvas,24,108,592,284,t.card,12)
+    t.text(canvas,48,132,tr('exiting' if waiting else 'exitTitle'))
+    key = 'exitWait' if waiting else 'exitGuard' if armed else 'exitDrawing' if drawing else 'exitTitle'
+    t.text(canvas,48,186,tr(key),t.sub,True)
+    if not waiting:
+        t.button(canvas,*STAY_BUTTON,tr('stay'),'secondary')
+        t.button(canvas,*CONFIRM_EXIT_BUTTON,tr('exit'),'primary')
     return canvas
 
 

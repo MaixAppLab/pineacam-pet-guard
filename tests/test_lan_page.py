@@ -5,7 +5,7 @@ import json
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
-from petguard import i18n, paths, profiles, ui
+from petguard import config, i18n, paths, profiles, ui
 from urllib.parse import urlsplit
 
 from petguard.server import lan_page
@@ -13,6 +13,53 @@ from petguard.statistics import Statistics
 
 
 class LanPageTests(unittest.TestCase):
+    def test_key_editor_add_replace_and_access_controls(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(paths,'DATA',Path(d)), \
+                patch.dict('os.environ',{},clear=True), patch.object(config,'KEY_REV',0):
+            stats = Statistics(Path(d)/'journal')
+            # Serve the real page, then isolate credentials from the developer's .env.
+            with lan_page('127.0.0.1',0,stats) as url, patch.object(paths,'ROOT',Path(d)/'app'):
+                def call(payload=None, origin=None, host=None, route='/api/key'):
+                    conn = http.client.HTTPConnection('127.0.0.1',urlsplit(url).port,timeout=2)
+                    headers = {'Origin':origin or url.rstrip('/'),'Content-Type':'application/json'}
+                    if host:
+                        headers['Host'] = host
+                    try:
+                        conn.request('GET' if payload is None else 'POST',route,
+                                     None if payload is None else json.dumps(payload),headers)
+                        result = conn.getresponse()
+                        raw = result.read()
+                        for secret in (b'first-secret', b'second-secret'):
+                            self.assertNotIn(secret,raw)
+                        return result.status,raw
+                    finally:
+                        conn.close()
+                self.assertIn(b'href="/config"',call(route='/')[1])
+                self.assertIn(b'type="password"',call(route='/config')[1])
+                self.assertFalse(json.loads(call()[1])['configured'])
+                add = dict(key='first-secret',revision=0)
+                self.assertEqual(call(add,origin='http://other')[0],403)
+                self.assertEqual(call(add,origin='http://other',host='other')[0],403)
+                with patch('petguard.server.LanPageHandler.local_key_access',return_value=False):
+                    self.assertEqual(call(add)[0],403)
+                self.assertEqual(call(dict(key='Bearer wrong',revision=0))[0],400)
+                self.assertEqual(call(add)[0],200)
+                self.assertEqual(config.load_key(),'first-secret')
+                self.assertTrue(json.loads(call()[1])['configured'])
+                self.assertEqual(call(add)[0],409)
+                change = dict(key='second-secret',revision=1)
+                stats.start()
+                self.assertEqual(call(change)[0],409)
+                stats.stop('test')
+                with patch.dict('os.environ',PET_GUARD_API_KEY='first-secret'):
+                    self.assertTrue(json.loads(call()[1])['managed'])
+                    self.assertEqual(call(change)[0],403)
+                self.assertEqual(call(change)[0],200)
+                self.assertEqual(config.load_key(),'second-secret')
+                self.assertEqual(config.KEY_REV,2)
+                self.assertEqual((paths.DATA/'.env').stat().st_mode & 0o777,0o600)
+                self.assertEqual(call(route='/.env')[0],404)
+
     def test_settings_crud_defaults_uploads_and_conflicts(self):
         with tempfile.TemporaryDirectory() as d, patch.object(paths, 'DATA',Path(d)/'data'):
             root=Path(d)/'app'; (root/'config').mkdir(parents=True); (root/'sounds').mkdir()
